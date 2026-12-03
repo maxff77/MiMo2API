@@ -459,14 +459,6 @@ async def anthropic_messages(
     openai_messages = openai_body.get("messages", [])
     openai_tools = openai_body.get("tools", None)
 
-    # ── 获取账号 ──
-    account = config_manager.get_next_account()
-    if not account:
-        raise HTTPException(
-            status_code=503,
-            detail=_anthropic_error_response("no mimo account", "service_error"),
-        )
-
     # ── 构建 MiMo query ──
     # build_query_from_messages 需要 OpenAIMessage 对象（不是 dict）
     msgs_as_objects = []
@@ -475,6 +467,14 @@ async def anthropic_messages(
             msgs_as_objects.append(OpenAIMessage(**m))
         else:
             msgs_as_objects.append(m)
+
+    # ── 获取账号：续接会话必须用会话所属账号 ──
+    account = config_manager.get_account_for(msgs_as_objects, model)
+    if not account:
+        raise HTTPException(
+            status_code=503,
+            detail=_anthropic_error_response("no mimo account", "service_error"),
+        )
 
     tools_dict = openai_tools
 

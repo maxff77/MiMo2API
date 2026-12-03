@@ -496,7 +496,7 @@ async def chat_completions(
     # except Exception:
     #     pass
 
-    account = config_manager.get_next_account()
+    account = config_manager.get_account_for(request.messages, request.model)  # 续接会话用会话所属账号
     if not account:
         raise HTTPException(status_code=503, detail={"error": {"message": "no mimo account"}})
 

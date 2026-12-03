@@ -231,6 +231,16 @@ class ConfigManager:
             self.account_idx += 1
             return account
 
+    def get_account_for(self, messages: list, model: str) -> Optional[MimoAccount]:
+        """Continuación → la cuenta dueña de esa conversación MiMo; conversación nueva → round-robin."""
+        from .session_store import find_account
+        uid = find_account(messages, model)
+        with self.lock:
+            # mismo pool que get_next_account: dueño inválido (401) → otra cuenta → conversación nueva con historial completo
+            pool = [a for a in self.config.mimo_accounts if a.is_valid] or self.config.mimo_accounts
+            owner = next((a for a in pool if uid and a.user_id == uid), None)
+        return owner or self.get_next_account()
+
     def update_config(self, new_config: dict):
         """局部更新。敏感字段传入 *** / enc: / 空 时保留原值；未传入的键也保留。"""
         with self.lock:

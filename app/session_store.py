@@ -83,6 +83,40 @@ def _is_continuation(messages: list, stored_fingerprint: str) -> int:
     return 0
 
 
+def _best_match(sessions: list, messages: list, model: str) -> tuple:
+    """(session, (匹配条数, last_used)) or (None, None).
+
+    同一个开场消息（比如重复跑同一个 /命令）会留下多条同指纹会话：取匹配最长的，平局取最近用过的。
+    曾取列表里第一条 → 第二轮接进最旧的会话，里面是别的会话的失败记录（Claude Code 实测）
+    """
+    best, best_key = None, None
+    for s in sessions:
+        if s.get('model') != model or not s.get('fingerprint'):
+            continue
+        if s.get('prompt_tokens', 0) > TOKEN_THRESHOLD:
+            continue  # 超限 → 清屏，不再复用
+        if time.time() - s.get('last_used', 0) >= SESSION_TTL:
+            continue
+        n = _is_continuation(messages, s['fingerprint'])
+        if n and (best_key is None or (n, s.get('last_used', 0)) > best_key):
+            best, best_key = s, (n, s.get('last_used', 0))
+    return best, best_key
+
+
+def find_account(messages: list, model: str):
+    """Which account's MiMo conversation these messages continue (user_id), or None.
+
+    conversationId 属于某个账号，续接只发增量：轮询换号会把同一对话拆到两个 MiMo 会话，
+    各自缺对方的轮次（用户的回答进了 A，下一个 tool_result 进了 B → 模型一直“等你回答”，Claude Code 实测）。
+    """
+    found, found_key = None, None
+    for key, sessions in _load().items():
+        _, k = _best_match(sessions, messages, model)
+        if k and (found_key is None or k > found_key):
+            found, found_key = key.removeprefix("account_"), k
+    return found
+
+
 def get_or_create_session(
     account_id: str,
     messages: list,
@@ -114,21 +148,7 @@ def get_or_create_session(
     # 清理过期会话
     sessions = [s for s in sessions if now - s.get('last_used', 0) < SESSION_TTL]
 
-    # 尝试匹配现有会话
-    # 同一个开场消息（比如重复跑同一个 /命令）会留下多条同指纹会话：取匹配最长的，平局取最近用过的。
-    # 曾取列表里第一条 → 第二轮接进最旧的会话，里面是别的会话的失败记录（Claude Code 实测）
-    best, best_key = None, None
-    for s in sessions:
-        if s.get('model') != model:
-            continue
-        if not s.get('fingerprint'):
-            continue
-        if s.get('prompt_tokens', 0) > TOKEN_THRESHOLD:
-            continue  # 超限 → 清屏，不再复用
-        n = _is_continuation(messages, s['fingerprint'])
-        if n and (best_key is None or (n, s.get('last_used', 0)) > best_key):
-            best, best_key = s, (n, s.get('last_used', 0))
-
+    best, _ = _best_match(sessions, messages, model)
     if best:
         # 复用会话：更新指纹和最后使用时间
         best['fingerprint'] = current_fp

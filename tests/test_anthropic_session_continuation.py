@@ -65,8 +65,36 @@ def test_same_first_message_continues_newest_session_not_oldest():
     assert (got, is_new) == (new, False), (got, new, old)
 
 
+def test_turns_stay_on_the_account_that_owns_the_conversation():
+    """Con 2 cuentas el round-robin mandaba turnos alternos a 2 conversaciones MiMo distintas; cada una
+    solo recibía deltas → la respuesta del usuario llegaba a una y el siguiente tool_result a la otra
+    ("Pendiente tu respuesta" en bucle, sesión real de Claude Code)."""
+    ss.SESSION_FILE = Path(tempfile.mkdtemp()) / "sessions.json"
+    ar.MimoClient = FakeClient
+    ar.validate_api_key = lambda auth: True
+    vars(ar.config_manager).pop("get_next_account", None)  # el primer test lo reemplaza por una lambda
+    ar.config_manager.config.mimo_accounts = [MimoAccount(service_token="x", user_id=u, xiaomichatbot_ph="x") for u in ("a", "b")]
+    api = FastAPI()
+    api.include_router(ar.router)
+    http = TestClient(api)
+    tools = [{"name": "Bash", "description": "run", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}]
+    use = lambda i: {"role": "assistant", "content": [{"type": "tool_use", "id": f"c{i}", "name": "Bash", "input": {"command": "ls"}}]}
+    res = lambda i: {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"c{i}", "content": "app"}]}
+    m = [{"role": "user", "content": "configura el repo"}]
+    turns = [m, m + [use(1), res(1)]]
+    turns.append(turns[-1] + [{"role": "assistant", "content": "¿GitHub o local?"}, {"role": "user", "content": "github"}])
+    turns.append(turns[-1] + [use(2), res(2)])
+    for msgs in turns:
+        r = http.post("/v1/messages", json={"model": "mimo-v2.5-pro", "stream": True, "max_tokens": 10,
+                                            "tools": tools, "messages": msgs})
+        assert r.status_code == 200, r.text
+    convs = [c for _, c in CALLS]
+    assert len(set(convs)) == 1, f"turnos repartidos en {len(set(convs))} conversaciones: {convs}"
+
+
 if __name__ == "__main__":
-    for fn in (test_second_claude_code_turn_continues_same_conversation, test_same_first_message_continues_newest_session_not_oldest):
+    for fn in (test_second_claude_code_turn_continues_same_conversation, test_same_first_message_continues_newest_session_not_oldest,
+               test_turns_stay_on_the_account_that_owns_the_conversation):
         CALLS.clear()
         try:
             fn()
