@@ -587,6 +587,14 @@ def build_chunked_queries(
     current_parts = []
     current_len = 0
     first_chunk = True
+    suffix = "\n\n（内容未完，请不要回复，等待后续内容）"
+
+    # system 占一半以上预算时单独分段先发；否则首个 chunk 的 chunk_budget 可能 ≤0 → 下方 while 死循环吃光内存
+    if sys_len + 1 > available // 2:
+        step = available - len(suffix)
+        for i in range(0, sys_len, step):
+            chunks.append(system_prefix[i:i + step] + suffix)
+        first_chunk = False
 
     for ms in msg_strs:
         part_len = len(ms) + 1  # +1 for \n
@@ -603,7 +611,6 @@ def build_chunked_queries(
             # 拆分这条超长消息
             role_prefix = ms.split(": ", 1)[0] + ": " if ": " in ms else ""
             body = ms[len(role_prefix):]
-            suffix = "\n\n（内容未完，请不要回复，等待后续内容）"
             chunk_budget = chunk_available - len(role_prefix) - len(suffix) - 1
             pos = 0
             while pos < len(body):
