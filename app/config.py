@@ -225,7 +225,9 @@ class ConfigManager:
         with self.lock:
             if not self.config.mimo_accounts:
                 return None
-            account = self.config.mimo_accounts[self.account_idx % len(self.config.mimo_accounts)]
+            # ponytail: salta cuentas marcadas inválidas (401); si todas lo están, rota sobre todas
+            pool = [a for a in self.config.mimo_accounts if a.is_valid] or self.config.mimo_accounts
+            account = pool[self.account_idx % len(pool)]
             self.account_idx += 1
             return account
 

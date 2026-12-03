@@ -213,6 +213,8 @@ class MimoClient:
                 return await self._call_api_once(query, thinking, model, multi_medias, attachments, conversation_id, reasoning_effort)
             except MimoApiError as e:
                 last_error = e
+                if e.status_code == 401:
+                    self.account.is_valid = False  # cookie caducada → get_next_account la salta
                 if e.status_code in (401, 403, 404):
                     raise
                 if attempt < MAX_RETRIES - 1:
@@ -383,6 +385,8 @@ class MimoClient:
             ) as response:
                 if response.status_code != 200:
                     error_body = await response.aread()
+                    if response.status_code == 401:
+                        self.account.is_valid = False
                     raise MimoApiError(response.status_code, error_body.decode(errors="replace"))
 
                 splitter = FastchatSplitter() if fastchat else None
