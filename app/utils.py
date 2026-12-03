@@ -399,6 +399,23 @@ async def upload_media_to_mimo(
             return None
 
 
+def _split_system(messages: list) -> tuple:
+    """(system prompt, resto). Solo los system iniciales forman el prompt; los de mitad de conversación
+    (Claude Code manda ahí la salida de hooks) se quedan en su sitio del historial.
+    Antes se sacaban todos y el último pisaba al real: conversación nueva sin el system prompt de
+    Claude Code, y en continuación el hook nunca llegaba."""
+    i = 0
+    while i < len(messages) and messages[i].role == "system":
+        i += 1
+    texts = []
+    for msg in messages[:i]:
+        content = msg.content or ""
+        if isinstance(content, list):
+            content = " ".join(item.get("text", "") for item in content if isinstance(item, dict) and item.get("type") == "text")
+        texts.append(str(content).strip())
+    return "\n\n".join(t for t in texts if t), list(messages[i:])
+
+
 def build_query_from_messages(
     messages: list,
     tools: list = None,
@@ -420,25 +437,8 @@ def build_query_from_messages(
     from .tool_call import build_tool_prompt
 
     query_parts = []
-    system_text = ""
-
-    # 分离 system 消息和其他消息
-    non_system_msgs = []
-    for msg in messages:
-        role = msg.role
-        content = msg.content or ""
-
-        if role == "system":
-            if isinstance(content, list):
-                text_parts = []
-                for item in content:
-                    if isinstance(item, dict) and item.get("type") == "text":
-                        text_parts.append(item.get("text", ""))
-                content = " ".join(text_parts)
-            system_text = str(content).strip()
-            continue
-
-        non_system_msgs.append(msg)
+    # non_system_msgs 仍含对话中段的 system（hook 输出），按原位渲染为 "system: ..."
+    system_text, non_system_msgs = _split_system(messages)
 
     # continuation 模式：默认只取最后一条 user 消息
     # （MiMo 服务端通过 conversationId 已有上下文）
@@ -549,18 +549,8 @@ def build_chunked_queries(
 
     from .tool_call import build_tool_prompt
 
-    # 提取 system 和 tool prompt
-    system_text = ""
-    non_system_msgs = []
-    for msg in messages:
-        if msg.role == "system":
-            content = msg.content or ""
-            if isinstance(content, list):
-                text_parts = [item.get("text", "") for item in content if isinstance(item, dict) and item.get("type") == "text"]
-                content = " ".join(text_parts)
-            system_text = str(content).strip()
-        else:
-            non_system_msgs.append(msg)
+    # 提取 system 和 tool prompt（non_system_msgs 仍含对话中段的 system）
+    system_text, non_system_msgs = _split_system(messages)
 
     if tools:
         tool_prompt = build_tool_prompt(tools, passthrough=passthrough)

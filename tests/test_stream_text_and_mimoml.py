@@ -131,6 +131,20 @@ def test_continuation_sends_trailing_tool_results_and_text():
     assert q.index("tool: ") < q.index("user: y ahora lee README") and "corre ls" not in q, q[-300:]
 
 
+def test_mid_conversation_system_messages_stay_in_place():
+    """Claude Code manda la salida de hooks como role=system a mitad de conversación. Se sacaban todos
+    a la cabecera y el último pisaba al real: conversación nueva sin el system prompt de Claude Code,
+    y en continuación el hook no llegaba nunca."""
+    h = [M(role="system", content="SYS_REAL"), M(role="user", content="hola"), M(role="system", content="HOOK_INICIO"),
+         M(role="assistant", content="¿A o B?"), M(role="user", content="A"), M(role="system", content="HOOK_FINAL")]
+    for q in (build_query_from_messages(h, tools=BIG_TOOLS[:1]), "".join(build_chunked_queries(h, tools=BIG_TOOLS[:1]))):
+        assert q.startswith("system: SYS_REAL"), q[:80]
+        assert q.index("user: hola") < q.index("system: HOOK_INICIO") < q.index("assistant: ¿A o B?"), q[-300:]
+        assert q.rstrip().endswith("system: HOOK_FINAL"), q[-120:]
+    q = build_query_from_messages(h, tools=BIG_TOOLS[:1], continuation=True)
+    assert "user: A\nsystem: HOOK_FINAL" in q and "SYS_REAL" not in q and "HOOK_INICIO" not in q, q[-200:]
+
+
 def test_anthropic_tool_result_keeps_accompanying_text():
     from app.anthropic import convert_request
     ob = convert_request({"messages": [
