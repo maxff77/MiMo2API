@@ -20,11 +20,14 @@ THINK_CLOSE = "</think>"
 
 
 async def stream_chat(client, query, thinking, model, multi_medias=None,
-                      conversation_id=None, reasoning_effort=None):
+                      conversation_id=None, reasoning_effort=None, tool_names=None):
     """stream_api 的兼容层：把 v3 的 reasoning 增量折成 <think> 标签。
 
     routes / anthropic_routes 各端点仍按标签解析思考块，这里只做协议形状转换，
     正文、usage、citations 原样透传。
+    给了 tool_names 时：模型在思考里发的原生调用（上游 toolCalls 事件）就是真调用 → 产出
+    {"type":"tool_calls"} 后停止读上游。不停的话上游拿自家内置工具执行它 → "工具调用失败"，
+    模型反复重试后放弃（Claude Code 实测）。
     """
     in_think = False
     async for item in client.stream_api(
@@ -32,6 +35,19 @@ async def stream_chat(client, query, thinking, model, multi_medias=None,
         conversation_id=conversation_id, reasoning_effort=reasoning_effort,
     ):
         kind = item.get("type")
+        if kind == "tool_calls":
+            from .tool_call import _resolve_tool_name
+            calls = []
+            for c in item["calls"] if tool_names else []:
+                name = _resolve_tool_name(c["function"]["name"], tool_names)
+                if name:
+                    calls.append({**c, "function": {**c["function"], "name": name}})
+            if not calls:
+                continue  # 上游自家工具（搜索等）
+            if in_think:
+                yield {"type": "text", "content": THINK_CLOSE}
+            yield {"type": "tool_calls", "calls": calls}
+            return
         if kind == "reasoning":
             piece = item.get("content") or ""
             if not piece:
@@ -405,6 +421,11 @@ class MimoClient:
                             text = payload.get("content")
                             if text:
                                 yield {"type": "text", "content": text}
+                            if payload.get("toolCalls"):
+                                yield {"type": "tool_calls", "calls": [
+                                    {"id": c.get("id") or f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+                                     "function": {"name": c.get("name", ""), "arguments": c.get("arguments") or "{}"}}
+                                    for c in payload["toolCalls"]]}
                     elif event in ("search", "web_search"):
                         results = self._search_results(payload)
                         if results:

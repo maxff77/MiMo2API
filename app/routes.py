@@ -316,7 +316,7 @@ def _strip_tool_result_blocks(text: str) -> str:
     cleaned = re.sub(r'\[tool_result\s+id=\S+\]\s*', '', cleaned, flags=re.IGNORECASE)
     # XML 格式: <tool_result>...</tool_result>（模型学会的另一种格式）
     cleaned = re.sub(r'</?tool_result>\s*', '', cleaned, flags=re.IGNORECASE)
-    return cleaned.strip()
+    return cleaned  # 不 strip — 流式逐块调用，strip 会吃掉块边界空格
 
 
 def _camel_case(name: str) -> str:
@@ -338,7 +338,8 @@ def _strip_tool_name_prefix(text: str, tool_names: list) -> str:
         if '_' in n:
             variants.append(re.escape(_camel_case(n)))
     escaped = '|'.join(variants)
-    cleaned = re.sub(rf'^({escaped})\s*\n?', '', text.strip(), flags=re.IGNORECASE)
+    # 只删独占首行的工具名：Claude Code 的工具名是常用词（Read/Edit/Write），带正文的首词必须保留
+    cleaned = re.sub(rf'^\s*({escaped})[ \t]*(?:\n|$)', '', text, flags=re.IGNORECASE)
     return cleaned.strip()
 
 
@@ -357,14 +358,19 @@ def _strip_mimo_prefix(text: str) -> str:
     return cleaned.strip()
 
 
-def _clean_response_text(text: str, tool_names: list = None) -> str:
-    """综合文本清理管道：TOOL_RESULT + 工具前缀 + MiMo前缀 + 工具文本残留。"""
-    text = _strip_tool_result_blocks(text)
-    if tool_names:
-        text = _strip_tool_name_prefix(text, tool_names)
-    text = _strip_mimo_prefix(text)
-    text = clean_tool_text(text)
-    return text
+_MIMO_NATIVE_NAMES = {'websearch', 'gettimeinfo', 'gettime', 'sessionsearch', 'imagesearch',
+                      'filesearch', 'getlocation', 'webextract', 'getweather', 'calculator'}
+
+
+def _clean_response_text(text: str) -> str:
+    """流式逐块清理：只去标签残留。
+
+    不 strip、不删客户端工具名：逐块 strip 吃掉块边界空格（"ninguna herramienta"→"ningunaherramienta"），
+    逐块删工具名吃掉正文里的 `Bash`/Read。MiMo 原生工具名只在整块恰好是它时才算独立事件而丢弃。
+    """
+    if text and text.strip().lower() in _MIMO_NATIVE_NAMES:
+        return ""
+    return clean_tool_text(_strip_tool_result_blocks(text))
 
 
 # ─── Think 标签处理 ──────────────────────────────────────────
@@ -812,10 +818,13 @@ async def _stream_response(
             pending_text = ""
             async for sse_data in stream_chat(
                 client, query, thinking, model, multi_medias,
-                conversation_id=conv_id, reasoning_effort=reasoning_effort,
+                conversation_id=conv_id, reasoning_effort=reasoning_effort, tool_names=tool_names,
             ):
                 if sse_data.get("type") == "usage":
                     last_usage = sse_data
+                    continue
+                if sse_data.get("type") == "tool_calls":  # 上游原生调用（stream_chat 已按 tool_names 过滤）
+                    collected_tool_calls.extend(sse_data["calls"])
                     continue
                 chunk = sse_data.get("content", "")
                 if not chunk:
@@ -836,7 +845,7 @@ async def _stream_response(
                                 # Feed through sieve — 工具命中前正文实时流出，命中后缓冲
                                 for ev in sieve.feed(safe):
                                     if ev.type == 'text':
-                                        clean = _clean_response_text(ev.data, tool_names)
+                                        clean = _clean_response_text(ev.data)
                                         if clean:
                                             if collected_tool_calls:
                                                 content_buffer_chunks.append(clean)
@@ -852,7 +861,7 @@ async def _stream_response(
                         if safe:
                             for ev in sieve.feed(safe):
                                 if ev.type == 'text':
-                                    clean = _clean_response_text(ev.data, tool_names)
+                                    clean = _clean_response_text(ev.data)
                                     if clean:
                                         if collected_tool_calls:
                                             content_buffer_chunks.append(clean)
@@ -882,7 +891,7 @@ async def _stream_response(
             if buffer and not in_think:
                 for ev in sieve.feed(buffer):
                     if ev.type == 'text':
-                        clean = _clean_response_text(ev.data, tool_names)
+                        clean = _clean_response_text(ev.data)
                         if clean:
                             if collected_tool_calls:
                                 content_buffer_chunks.append(clean)
@@ -894,7 +903,7 @@ async def _stream_response(
             # 刷新 sieve，回收最终残留 text/tool_calls
             for ev in sieve.flush():
                 if ev.type == 'text':
-                    clean = _clean_response_text(ev.data, tool_names)
+                    clean = _clean_response_text(ev.data)
                     if clean:
                         if collected_tool_calls:
                             content_buffer_chunks.append(clean)
@@ -2280,7 +2289,7 @@ async def _stream_response_events(body: dict, account):
                             if safe:
                                 for ev in sieve.feed(safe):
                                     if ev.type == 'text':
-                                        clean = _clean_response_text(ev.data, tool_names)
+                                        clean = _clean_response_text(ev.data)
                                         if clean:
                                             text_parts.append(clean)
                                             if not content_started:
@@ -2311,7 +2320,7 @@ async def _stream_response_events(body: dict, account):
                         if safe:
                             for ev in sieve.feed(safe):
                                 if ev.type == 'text':
-                                    clean = _clean_response_text(ev.data, tool_names)
+                                    clean = _clean_response_text(ev.data)
                                     if clean:
                                         text_parts.append(clean)
                                         if not content_started:
@@ -2406,7 +2415,7 @@ async def _stream_response_events(body: dict, account):
             if buffer and not in_think:
                 for ev in sieve.feed(buffer):
                     if ev.type == 'text':
-                        clean = _clean_response_text(ev.data, tool_names)
+                        clean = _clean_response_text(ev.data)
                         if clean:
                             text_parts.append(clean)
                             if not content_started:
@@ -2432,7 +2441,7 @@ async def _stream_response_events(body: dict, account):
 
             for ev in sieve.flush():
                 if ev.type == 'text':
-                    clean = _clean_response_text(ev.data, tool_names)
+                    clean = _clean_response_text(ev.data)
                     if clean:
                         text_parts.append(clean)
                         if not content_started:

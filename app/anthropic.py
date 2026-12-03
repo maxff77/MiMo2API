@@ -137,16 +137,16 @@ def convert_messages(
                         "content": tr_text,
                     })
 
-            # 纯 text+image 不走 tool_result 分支
-            if not tool_results:
-                combined_text = "\n".join(t for t in text_parts if t)
-                if combined_text:
-                    new_blocks.insert(0, {"type": "text", "text": combined_text})
+            # 与 tool_result 同条的 text/image 紧跟 tool 消息发出（Claude Code 的 system-reminder、用户插话）；
+            # 曾整段丢弃 → 模型看不到用户的新指令
+            combined_text = "\n".join(t for t in text_parts if t)
+            if combined_text:
+                new_blocks.insert(0, {"type": "text", "text": combined_text})
 
-                if new_blocks:
-                    result.append({"role": "user", "content": new_blocks})
-                else:
-                    result.append({"role": "user", "content": combined_text})
+            if new_blocks:
+                result.append({"role": "user", "content": new_blocks})
+            elif not tool_results:
+                result.append({"role": "user", "content": combined_text})
 
         elif isinstance(content, str):
             # 纯字符串（兼容）

@@ -57,7 +57,7 @@ def _fingerprint(messages: list) -> str:
     return hashlib.sha256(content.encode()).hexdigest()
 
 
-def _is_continuation(messages: list, stored_fingerprint: str) -> bool:
+def _is_continuation(messages: list, stored_fingerprint: str) -> int:
     """检查当前消息列表是否是存储在 fingerprint 中的会话的延续。
 
     策略（与 GoblinHonest 的 isMessageContinuation 一致）：
@@ -78,9 +78,9 @@ def _is_continuation(messages: list, stored_fingerprint: str) -> bool:
         )
         slice_fp = _fingerprint(slice_msgs)
         if slice_fp == stored_fingerprint:
-            return True
+            return i  # 匹配的消息条数：越长越具体
 
-    return False
+    return 0
 
 
 def get_or_create_session(
@@ -115,23 +115,26 @@ def get_or_create_session(
     sessions = [s for s in sessions if now - s.get('last_used', 0) < SESSION_TTL]
 
     # 尝试匹配现有会话
+    # 同一个开场消息（比如重复跑同一个 /命令）会留下多条同指纹会话：取匹配最长的，平局取最近用过的。
+    # 曾取列表里第一条 → 第二轮接进最旧的会话，里面是别的会话的失败记录（Claude Code 实测）
+    best, best_key = None, None
     for s in sessions:
         if s.get('model') != model:
             continue
         if not s.get('fingerprint'):
             continue
+        if s.get('prompt_tokens', 0) > TOKEN_THRESHOLD:
+            continue  # 超限 → 清屏，不再复用
+        n = _is_continuation(messages, s['fingerprint'])
+        if n and (best_key is None or (n, s.get('last_used', 0)) > best_key):
+            best, best_key = s, (n, s.get('last_used', 0))
 
-        if _is_continuation(messages, s['fingerprint']):
-            # token 超限检查
-            if s.get('prompt_tokens', 0) > TOKEN_THRESHOLD:
-                # 超限 → 清屏，跳出匹配创建新会话
-                continue
-
-            # 复用会话：更新指纹和最后使用时间
-            s['fingerprint'] = current_fp
-            s['last_used'] = now
-            _save({**db, key: sessions})
-            return s['conversation_id'], False
+    if best:
+        # 复用会话：更新指纹和最后使用时间
+        best['fingerprint'] = current_fp
+        best['last_used'] = now
+        _save({**db, key: sessions})
+        return best['conversation_id'], False
 
     # 没有匹配的会话 → 创建新会话
     return _create_new(key, model, sessions, db)

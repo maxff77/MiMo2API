@@ -115,10 +115,10 @@ def extract_medias_from_messages(messages: list) -> Tuple[str, list, list, list]
 
 
 def _serialize_tool_calls(tool_calls: list) -> str:
-    """工具调用序列化 — 输出模型原生的 antml invoke 方言（兼容 dict 和 pydantic model）。
+    """工具调用序列化 — MiMoML 形态（兼容 dict 和 pydantic model）。
 
-    历史里保留模型自己发的调用形态（v2.6 说 antml），
-    旧的 `TOOL_CALL: name(k=v)` 文本模型对不上号。
+    与提示词要求的格式一致。模型的原生调用（上游 toolCalls 事件）由 stream_chat 直接接住；
+    历史里保持 MiMoML 示范，避免模型去模仿别的文本格式。
     """
     tc_lines = []
     for tc in tool_calls:
@@ -139,11 +139,11 @@ def _serialize_tool_calls(tool_calls: list) -> str:
                 if v is not None and not isinstance(v, (str, int, float, bool)):
                     v = _json.dumps(v, ensure_ascii=False)
                 v = str(v).replace("]]>", "]]&gt;")
-                params += f'  <antml:parameter name="{k}"><![CDATA[{v}]]></antml:parameter>\n'
+                params += f'  <|MiMoML|parameter name="{k}"><![CDATA[{v}]]></|MiMoML|parameter>\n'
 
-        tc_lines.append(f'<antml:invoke name="{fname}">\n{params}</antml:invoke>')
+        tc_lines.append(f'<|MiMoML|invoke name="{fname}">\n{params}</|MiMoML|invoke>')
 
-    return "\n".join(tc_lines)
+    return "<|MiMoML|tool_calls>\n" + "\n".join(tc_lines) + "\n</|MiMoML|tool_calls>"
 
 
 def _format_tool_result(content: str, tool_call_id: str = "", name: str = "") -> str:
@@ -414,7 +414,7 @@ def build_query_from_messages(
     无 system 消息但有 tools 时自动补 system。
     passthrough=True 时跳过 MiMoML 格式说明书，直接嵌入原始工具定义。
 
-    continuation=True 时只发 system + tools + 最后一条 user 消息，
+    continuation=True 时只发最小 MiMoML 规则（有 tools 时）+ 最后一条 user 消息 / 工具结果，
     跳过历史对话（MiMo 服务端通过 conversationId 已有上下文）。
     """
     from .tool_call import build_tool_prompt
@@ -444,10 +444,13 @@ def build_query_from_messages(
     # （MiMo 服务端通过 conversationId 已有上下文）
     # 尾部带工具回传时只发 tool 结果：模型自己记得刚发的调用，
     # 重发 user 问题会被当成"用户重复提问"→ 拿不到结果就循环重调工具（RikkaHub 实测）
+    # 只发上次 assistant 之后的新消息（尾部工具结果 / 新问题）。曾取全历史所有 role=tool：
+    # 工具用过一次后，用户的新问题被丢、旧工具结果每轮重发（Claude Code 实测）
     if continuation and non_system_msgs:
-        tool_tail = [m for m in non_system_msgs if getattr(m, 'role', '') == 'tool']
-        if tool_tail:
-            non_system_msgs = tool_tail
+        last_asst = max((i for i, m in enumerate(non_system_msgs) if m.role == "assistant"), default=-1)
+        tail = non_system_msgs[last_asst + 1:] if last_asst >= 0 else []
+        if tail:
+            non_system_msgs = tail
         else:
             last_user = None
             for msg in reversed(non_system_msgs):
@@ -477,8 +480,13 @@ def build_query_from_messages(
 
         query_parts.append(f"{role}: {content}")
 
-    # 工具提示词嵌入 system 消息（一次，不再每轮重复追加末尾）
-    if tools:
+    # 续接：上游 conversationId 里已有 system + tools JSON，不重发。
+    # Claude Code 的 system+工具定义约 1.2MB，每轮重发进同一会话 2-3 轮就撑爆 1M 上下文；只重申最小规则
+    if continuation:
+        from .tool_call import MIMOML_RULES
+        system_text = MIMOML_RULES if tools else ""
+    # 工具提示词嵌入 system 消息（新会话一次）
+    elif tools:
         tool_prompt = build_tool_prompt(tools, passthrough=passthrough)
         if tool_prompt:
             if system_text:
@@ -641,5 +649,8 @@ def build_chunked_queries(
         chunks.append(prefix + "\n".join(current_parts))
 
     final = [c for c in chunks if c.strip()]
+    if tools and len(final) > 1:
+        from .tool_call import MIMOML_RULES
+        final[-1] = f"system: {MIMOML_RULES}\n" + final[-1]
     print(f"[QueryGuard] Query split into {len(final)} chunks: {[len(c) for c in final]} chars")
     return final

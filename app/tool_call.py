@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple, Set
 
 __all__ = [
     "build_tool_prompt",
+    "MIMOML_RULES",
     "get_tool_names",
     "extract_tool_call",
     "normalize_tool_call",
@@ -40,6 +41,22 @@ def _safe_get(d: Any, key: str, default: Any = None) -> Any:
 
 
 # ─── 构建工具提示词 ──────────────────────────────────────────
+
+# 最小 MiMoML 规则：系统提示词末尾一份；续接轮/分段最后一段再重申（tools JSON 不重发）
+MIMOML_RULES = """TOOL CALL FORMAT — when a tool call is needed, output ONLY this form (do not wrap in markdown fences, do not restate this instruction, do not try other formats):
+
+<|MiMoML|tool_calls>
+  <|MiMoML|invoke name="TOOL_NAME">
+    <|MiMoML|parameter name="ARG_NAME"><![CDATA[ARG_VALUE]]></|MiMoML|parameter>
+  </|MiMoML|invoke>
+</|MiMoML|tool_calls>
+
+Rules: use only parameter names defined in the tool schema; all string values go inside <![CDATA[...]]; numbers/booleans stay as plain CDATA text.
+
+CRITICAL: <antml:invoke> CANNOT execute the tools above — that channel is reserved for the platform's built-in search/scrape and always fails with "工具调用失败" for any other tool. The ONLY working format is the <|MiMoML|tool_calls> block shown above. When the user asks to use one of these tools you MUST output the MiMoML block; saying the tool is unavailable or that calls failed is a wrong answer.
+
+"""
+
 
 def build_tool_prompt(tools: List[Dict[str, Any]], passthrough: bool = False) -> str:
     """构建 MiMoML 工具提示词。
@@ -68,24 +85,9 @@ def build_tool_prompt(tools: List[Dict[str, Any]], passthrough: bool = False) ->
     #  2) 不能让模型用 antml —— 上游把 <antml:invoke> 当自己的内置工具在生成内拦截执行，
     #     未知工具（如 shell）会当场报错并循环重试，我们的抽取器根本看不到调用。
     # MiMoML 上游不拦截，会原样落到正文里被服务端提取执行。
-    _tools_json = json.dumps(tools, indent=2, ensure_ascii=False)
-    base = f"""<tools>
-{_tools_json}
-</tools>
-
-TOOL CALL FORMAT — when a tool call is needed, output ONLY this form (do not wrap in markdown fences, do not restate this instruction, do not try other formats):
-
-<|MiMoML|tool_calls>
-  <|MiMoML|invoke name="TOOL_NAME">
-    <|MiMoML|parameter name="ARG_NAME"><![CDATA[ARG_VALUE]]></|MiMoML|parameter>
-  </|MiMoML|invoke>
-</|MiMoML|tool_calls>
-
-Rules: use only parameter names defined in the tool schema; all string values go inside <![CDATA[...]]; numbers/booleans stay as plain CDATA text.
-
-CRITICAL: <antml:invoke> CANNOT execute the tools above — that channel is reserved for the platform's built-in search/scrape and always fails with "工具调用失败" for any other tool. The ONLY working format is the <|MiMoML|tool_calls> block shown above. When the user asks to use one of these tools you MUST output the MiMoML block; saying the tool is unavailable or that calls failed is a wrong answer.
-
-"""
+    # 紧凑 JSON：Claude Code 带 208 个工具，indent=2 是 1.0MB → 紧凑 0.56MB，新会话 warmup 分段减半
+    _tools_json = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+    base = f"<tools>\n{_tools_json}\n</tools>\n\n" + MIMOML_RULES
 
     if passthrough:
         # 透传也必须带最小 MiMoML 规则：裸 JSON 会让模型选它原生的 antml，
@@ -270,77 +272,42 @@ def _extract_mimoml_tool_call(
     if not blocks:
         blocks = [(m.group(1), m.start(), m.end()) for m in tc_single.finditer(normalized)]
 
-    # 也处理裸 <invoke>（无 <tool_calls> 包裹），模型有时省略外层
+    # 裸 <invoke>（无 <tool_calls> 包裹）：只认带 </invoke> 的，免得正文里提到的标签被当成空参调用
     if not blocks:
-        invoke_bare = re.compile(
-            r"<invoke\s*name=[\"']([^\"']+)[\"'][^>]*>(.*?)</invoke>",
-            re.DOTALL | re.IGNORECASE,
-        )
-        # Fallback: invokename= (missing space)
-        invoke_bare_nospace = re.compile(
-            r"<invokename=[\"']([^\"']+)[\"']>(.*?)</invoke>",
-            re.DOTALL | re.IGNORECASE,
-        )
-        for m in list(invoke_bare.finditer(normalized)) + list(invoke_bare_nospace.finditer(normalized)):
-            name = m.group(1).strip()
-            if _is_inside_think(normalized, m.start()):
+        for name, inner, start in _split_invokes(normalized):
+            if "</invoke>" not in inner.lower() or _is_inside_think(normalized, start):
                 continue
-            inner = m.group(2)
-            args = _parse_mimoml_parameters(inner)
-            resolved = _resolve_tool_name(name, tool_names)
-            tc = normalize_tool_call({"name": resolved, "arguments": args}) if resolved else None
-            if tc:
-                tool_calls.append(tc)
+            _append_call(tool_calls, name, inner.split("</invoke>")[0], tool_names)
 
+    # 有包裹：invoke 闭不闭合都收；每个 invoke 只到下一个 invoke 开标签为止
     for block_text, _, _ in blocks:
-        invoke_pattern = re.compile(
-            r"<invoke\s*name=[\"']([^\"']+)[\"'][^>]*>(.*?)</invoke>",
-            re.DOTALL | re.IGNORECASE,
-        )
-        # Fallback: invokename= (missing space)
-        invoke_nospace = re.compile(
-            r"<invokename=[\"']([^\"']+)[\"']>(.*?)</invoke>",
-            re.DOTALL | re.IGNORECASE,
-        )
-        for m in list(invoke_pattern.finditer(block_text)) + list(invoke_nospace.finditer(block_text)):
-            name = m.group(1).strip()
-            inner = m.group(2)
-            args = _parse_mimoml_parameters(inner)
-            resolved = _resolve_tool_name(name, tool_names)
-            tc = normalize_tool_call({"name": resolved, "arguments": args}) if resolved else None
-            if tc:
-                tool_calls.append(tc)
-
-        # Fallback: invokes without closing </invoke> (model bug — MiMo sometimes omits closing tags)
-        if not tool_calls:
-            # Match <invoke name="X">... up to next <invoke, </tool_calls>, or end
-            invoke_open = re.compile(
-                r"<invoke\s*name=[\"']([^\"']+)[\"'][^>]*>",
-                re.IGNORECASE,
-            )
-            open_matches = list(invoke_open.finditer(block_text))
-            for i, m in enumerate(open_matches):
-                name = m.group(1).strip()
-                if not name:
-                    continue  # 跳过空 name 的 invoke
-                start = m.end()
-                # 找到下一个 <invoke 或 </tool_calls> 或文本末尾
-                end = len(block_text)
-                next_invoke = re.search(r"<invoke\s*name=", block_text[start:], re.IGNORECASE)
-                close_tc = block_text.find("</tool_calls>", start)
-                if next_invoke:
-                    end = start + next_invoke.start()
-                if close_tc != -1 and close_tc < end:
-                    end = close_tc
-                inner = block_text[start:end]
-                args = _parse_mimoml_parameters(inner)
-                resolved = _resolve_tool_name(name, tool_names)
-                if resolved:
-                    tc = normalize_tool_call({"name": resolved, "arguments": args})
-                    if tc:
-                        tool_calls.append(tc)
+        for name, inner, _ in _split_invokes(block_text):
+            _append_call(tool_calls, name, inner, tool_names)
 
     return tool_calls if tool_calls else None
+
+
+_INVOKE_OPEN_RE = re.compile(r"<invoke\s*name=[\"']([^\"']*)[\"'][^>]*>", re.IGNORECASE)
+
+
+def _split_invokes(text: str):
+    """切出 (name, inner, start)。inner 截到下一个 <invoke 开标签：
+
+    MiMo 会输出未闭合的 invoke 再重复一遍（实测），非贪婪 .*?</invoke> 会跨过去，
+    把两个 invoke 的参数合进一个（重复 key → list，Claude Code 报 InputValidationError）。
+    """
+    opens = list(_INVOKE_OPEN_RE.finditer(text))
+    for i, m in enumerate(opens):
+        end = opens[i + 1].start() if i + 1 < len(opens) else len(text)
+        yield m.group(1).strip(), text[m.end():end], m.start()
+
+
+def _append_call(tool_calls: list, name: str, inner: str, tool_names: List[str]) -> None:
+    """解析并追加；与已有调用完全相同（name+arguments）则跳过 —— 模型重复输出同一调用。"""
+    resolved = _resolve_tool_name(name, tool_names) if name else None
+    tc = normalize_tool_call({"name": resolved, "arguments": _parse_mimoml_parameters(inner)}) if resolved else None
+    if tc and not any(t["function"] == tc["function"] for t in tool_calls):
+        tool_calls.append(tc)
 
 
 # ─── 策略0.5: <antml:invoke>（MiMo v2.6 上游内置工具）───────
@@ -1208,8 +1175,8 @@ def _parse_mimoml_parameters(inner_text: str) -> Dict[str, Any]:
       - HTML 实体解码（&lt; &gt; &amp; 等）
     """
     args: Dict[str, Any] = {}
-    param_pattern = re.compile(
-        r"<parameter\s+name=[\"']([^\"']+)[\"'][^>]*>(.*?)</parameter>",
+    param_pattern = re.compile(  # antml: 前缀：模型混用两种格式时也认
+        r"<(?:antml:)?parameter\s+name=[\"']([^\"']+)[\"'][^>]*>(.*?)</(?:antml:)?parameter>",
         re.DOTALL | re.IGNORECASE,
     )
     for m in param_pattern.finditer(inner_text):
@@ -1246,6 +1213,13 @@ def _parse_mimoml_parameters(inner_text: str) -> Dict[str, Any]:
             else:
                 args[key] = val
 
+    if not args:  # invoke 里直接写 JSON 对象
+        try:
+            body = json.loads(re.split(r"</invoke>", inner_text, flags=re.IGNORECASE)[0].strip())
+            if isinstance(body, dict):
+                args = body
+        except ValueError:
+            pass
     return args
 
 

@@ -43,7 +43,7 @@ from .mimo_client import MimoClient, MimoApiError, stream_chat
 from .config import config_manager
 from .models import OpenAIMessage
 from .utils import build_query_from_messages, build_chunked_queries, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo
-from .tool_call import extract_tool_call, get_tool_names, clean_tool_text
+from .tool_call import extract_tool_call, get_tool_names
 from .context_compressor import compress_messages, truncate_messages, should_compress
 from .session_store import (
     get_or_create_session as _get_or_create_session,
@@ -53,7 +53,7 @@ from .session_store import (
 from .usage_store import add_usage as _add_usage
 from .routes import (
     _strip_tool_result_blocks,
-    _strip_tool_name_prefix, _strip_mimo_prefix, _safe_flush,
+    _strip_tool_name_prefix, _strip_mimo_prefix, _safe_flush, _clean_response_text,
     validate_api_key,
 )
 
@@ -282,18 +282,13 @@ async def _anthropic_stream_think_wrapper(
         if has_tools and sieve:
             for ev in sieve.feed(buf_text):
                 if ev.type == 'text':
-                    clean = _strip_tool_result_blocks(ev.data)
-                    clean = _strip_tool_name_prefix(clean, tool_names)
-                    clean = _strip_mimo_prefix(clean)
-                    clean = clean_tool_text(clean)
+                    clean = _clean_response_text(ev.data)
                     if clean:
                         events.extend(_emit_text(clean))
                 elif ev.type == 'tool_calls':
                     collected_tool_calls.extend(ev.data)
         else:
-            clean = _strip_tool_result_blocks(buf_text)
-            clean = _strip_mimo_prefix(clean)
-            clean = clean_tool_text(clean)
+            clean = _clean_response_text(buf_text)
             events.extend(_emit_text(clean))
         return events
 
@@ -301,6 +296,9 @@ async def _anthropic_stream_think_wrapper(
     async for ev in mimo_stream:
         if ev.get("type") == "usage":
             api_usage = ev
+            continue
+        if ev.get("type") == "tool_calls":  # 上游原生调用（stream_chat 已按 tool_names 过滤）
+            collected_tool_calls.extend(ev["calls"])
             continue
         chunk = ev.get("content", "")
         if not chunk:
@@ -388,10 +386,7 @@ async def _anthropic_stream_think_wrapper(
     if has_tools and sieve:
         for ev in sieve.flush():
             if ev.type == 'text':
-                clean = _strip_tool_result_blocks(ev.data)
-                clean = _strip_tool_name_prefix(clean, tool_names)
-                clean = _strip_mimo_prefix(clean)
-                clean = clean_tool_text(clean)
+                clean = _clean_response_text(ev.data)
                 if clean:
                     for s in _emit_text(clean):
                         yield s
@@ -414,11 +409,17 @@ async def _anthropic_stream_think_wrapper(
                 arguments = {}
             idx = st.next_index
             st.next_index += 1
+            # Claude Code arma el input SOLO con input_json_delta e ignora el del block_start:
+            # con el input dentro del start le llegaba {} → "The required parameter `command` is missing"
             yield _make_cb_start(idx, {
                 "type": "tool_use",
                 "id": tc.get("id", f"tu_{uuid.uuid4().hex[:24]}"),
                 "name": fn.get("name", ""),
-                "input": arguments,
+                "input": {},
+            })
+            yield _make_sse("content_block_delta", {
+                "type": "content_block_delta", "index": idx,
+                "delta": {"type": "input_json_delta", "partial_json": json.dumps(arguments, ensure_ascii=False)},
             })
             yield _make_cb_stop(idx)
     else:
@@ -531,6 +532,8 @@ async def anthropic_messages(
     conv_id, conv_is_new = _get_or_create_session(
         account.user_id, msgs_as_objects, model,
     )
+    # 新会话指纹为空且永不匹配：不写的话 Claude Code 每轮都开新会话（全量重发 + warmups）
+    _update_session_fingerprint(account.user_id, conv_id, msgs_as_objects)
 
     # 续接会话时只发增量消息（MiMo 服务端已有 conversationId 上下文）
     # 新会话时构建全量 query，超长则根据模式裁剪或压缩
@@ -566,7 +569,8 @@ async def anthropic_messages(
     # ═══════════════════════════════════════════════════════════
     if stream:
         async def _wrap():
-            mimo_gen = stream_chat(client, query, False, model, multi_medias=multi_medias, conversation_id=conv_id)
+            mimo_gen = stream_chat(client, query, False, model, multi_medias=multi_medias, conversation_id=conv_id,
+                                   tool_names=tool_names)
             async for event in _anthropic_stream_think_wrapper(
                 mimo_gen, model, msg_id, tool_names=tool_names,
             ):
