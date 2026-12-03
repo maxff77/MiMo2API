@@ -145,6 +145,17 @@ def test_mid_conversation_system_messages_stay_in_place():
     assert "user: A\nsystem: HOOK_FINAL" in q and "SYS_REAL" not in q and "HOOK_INICIO" not in q, q[-200:]
 
 
+def test_anthropic_mid_conversation_system_blocks_become_plain_text():
+    """Los hooks de Claude Code llegan como role=system con lista de bloques: caían en el fallback
+    str(content) y el modelo leía el repr de Python con \\n escapados."""
+    from app.anthropic import convert_request
+    ob = convert_request({"messages": [
+        {"role": "user", "content": "hola"},
+        {"role": "system", "content": [{"type": "text", "text": "HOOK\nlinea 2"}, {"type": "text", "text": "otro"}]},
+    ], "max_tokens": 1})
+    assert ob["messages"][-1] == {"role": "system", "content": "HOOK\nlinea 2\notro"}, ob["messages"][-1]
+
+
 def test_anthropic_tool_result_keeps_accompanying_text():
     from app.anthropic import convert_request
     ob = convert_request({"messages": [

@@ -152,6 +152,11 @@ def convert_messages(
             # 纯字符串（兼容）
             result.append({"role": role, "content": content})
 
+        elif isinstance(content, list):
+            # role=system 中段（Claude Code 的 hook 输出）是 text 块列表；曾走 fallback str() → 模型读到 Python repr
+            text = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+            result.append({"role": role, "content": text})
+
         else:
             # fallback
             text = str(content) if content else ""
