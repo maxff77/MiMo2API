@@ -64,6 +64,7 @@ async def next_query(
     tools: Optional[list],
     client_session: Optional[str],
     compress=None,
+    passthrough: bool = False,
 ) -> Plan:
     """Decisión de conversation continuity para este turno.
 
@@ -75,6 +76,8 @@ async def next_query(
         compress: callback async (messages, account) -> messages que aplica la política de
             compresión de la ruta. Se invoca solo si toca comprimir (full + umbral); si es
             None no se comprime.
+        passthrough: embeber las definiciones de herramientas crudas (política OpenAI;
+            Anthropic nunca lo usa).
 
     Returns:
         Plan con la cuenta, la conversación, los chunks y las marcas a grabar tras ejecutar.
@@ -108,10 +111,11 @@ async def next_query(
     # y ~150-200K caracteres por turno en vez de 1 (réplica de una sesión real de 32 turnos: 73 generaciones, 5,2M).
     covered, base = [], 0
     if full:
-        chunks = build_chunked_queries(messages, tools=tools, saved_out=covered)
+        chunks = build_chunked_queries(messages, tools=tools, passthrough=passthrough, saved_out=covered)
     else:
         since = None if saved == "legacy" else saved
-        chunks = [build_query_from_messages(messages, tools=tools, continuation=True, since=since,
+        chunks = [build_query_from_messages(messages, tools=tools, passthrough=passthrough,
+                                            continuation=True, since=since,
                                             no_truncate=since is not None)]
         if since is not None and len(chunks[0]) > int(os.getenv("MIMO_MAX_QUERY_CHARS", "102000")):
             # lo pendiente desde saved_upto ya no cabe en una query: los warmups lo guardan y el turno sigue ligero
