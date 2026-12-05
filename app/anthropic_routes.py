@@ -9,6 +9,7 @@ Anthropic Messages API 路由 — MiMo2API 适配层
   MiMo Response → OCR/Analyze → OpenAI dict → convert_response() → Anthropic Response
 """
 import json
+import os
 import uuid
 import time
 import re
@@ -42,15 +43,19 @@ from .batch import init_batch_storage as _anthropic_init_batch_storage
 from .mimo_client import MimoClient, MimoApiError, stream_chat
 from .config import config_manager
 from .models import OpenAIMessage
-from .utils import build_query_from_messages, build_chunked_queries, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo
+from .utils import build_query_from_messages, build_chunked_queries, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo, _split_system
 from .tool_call import extract_tool_call, get_tool_names
 from .context_compressor import compress_messages, truncate_messages, should_compress
 from .session_store import (
     get_or_create_session as _get_or_create_session,
     update_tokens as _update_session_tokens,
     update_fingerprint as _update_session_fingerprint,
+    get_saved_upto as _get_saved_upto,
+    set_saved_upto as _set_saved_upto,
+    BROKEN as _SESSION_BROKEN,
 )
 from .usage_store import add_usage as _add_usage
+from .debug_log import log as _dbg
 from .routes import (
     _strip_tool_result_blocks,
     _strip_tool_name_prefix, _strip_mimo_prefix, _safe_flush, _clean_response_text,
@@ -434,6 +439,24 @@ async def _anthropic_stream_think_wrapper(
 
 # ─── /v1/messages ────────────────────────────────────────────
 
+async def _send_warmup(client, query: str, model: str, conv_id: str, tries: int = 3) -> None:
+    """Manda un trozo previo y lo lee hasta el final: solo así MiMo lo guarda.
+
+    A veces el modelo ignora el "no respondas" y llama herramientas (las definiciones van en el trozo); el canal
+    interno de MiMo las falla y el modelo reintenta: 93 s y 16 llamadas medidos en un solo trozo. Al primer
+    toolCall se corta y se repite: un turno cortado no deja nada guardado, así que repetir no duplica.
+    """
+    for _ in range(tries):
+        cut = False
+        async for item in client.stream_api(query, False, model, conversation_id=conv_id):
+            if item.get("type") == "tool_calls":
+                cut = True
+                break
+        if not cut:
+            return
+    raise RuntimeError(f"warmup: el modelo llamó herramientas en {tries} intentos")
+
+
 @router.post("/v1/messages")
 async def anthropic_messages(
     request: Request,
@@ -469,7 +492,9 @@ async def anthropic_messages(
             msgs_as_objects.append(m)
 
     # ── 获取账号：续接会话必须用会话所属账号 ──
-    account = config_manager.get_account_for(msgs_as_objects, model)
+    # Claude Code manda su id de sesión: las conversaciones de una sesión nunca se mezclan con las de otra
+    client_session = request.headers.get("x-claude-code-session-id")
+    account = config_manager.get_account_for(msgs_as_objects, model, client_session)
     if not account:
         raise HTTPException(
             status_code=503,
@@ -530,51 +555,98 @@ async def anthropic_messages(
 
     # ── 会话管理 ──
     conv_id, conv_is_new = _get_or_create_session(
-        account.user_id, msgs_as_objects, model,
+        account.user_id, msgs_as_objects, model, client_session,
     )
     # 新会话指纹为空且永不匹配：不写的话 Claude Code 每轮都开新会话（全量重发 + warmups）
     _update_session_fingerprint(account.user_id, conv_id, msgs_as_objects)
 
-    # 续接会话时只发增量消息（MiMo 服务端已有 conversationId 上下文）
-    # 新会话时构建全量 query，超长则根据模式裁剪或压缩
+    # MiMo solo guarda un turno si su stream se lee hasta el final; el proxy lo corta en cada llamada nativa y ese
+    # turno se pierde entero. Se manda lo que MiMo no tiene: todo si la conversación está vacía (nueva, o con su
+    # primer turno cortado), si no desde saved_upto. Sin esto el modelo olvidaba la tarea (Claude Code real).
+    n_hist = len(_split_system(msgs_as_objects)[1])  # antes de comprimir: índices como los manda el cliente
+    saved = None if conv_is_new else _get_saved_upto(account.user_id, conv_id)
+    full = saved is None
+
     client = MimoClient(account)
-    if conv_is_new and should_compress(msgs_as_objects):
+    compressed = False
+    if full and should_compress(msgs_as_objects):
+        compressed = True  # los índices ya no son los del cliente → no se puede llevar saved_upto
         mode = config_manager.config.compression_mode
         if mode == "compress":
             _, msgs_as_objects = await compress_messages(msgs_as_objects, model, client)
         else:
             msgs_as_objects = truncate_messages(msgs_as_objects)
-    if conv_is_new:
-        chunks = build_chunked_queries(
-            msgs_as_objects, tools=tools_dict
-        )
-        query = chunks[-1]
-        for warmup_query in chunks[:-1]:
-            try:
-                await client.call_api(warmup_query, False, model, conversation_id=conv_id)
-                print(f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}")
-            except Exception as e:
-                print(f"[QueryGuard] Warmup chunk failed: {e}")
+    # Los chunks previos al último (warmups) se leen hasta el final → MiMo los guarda aunque el último se corte.
+    # covered = mensajes que quedan enteros en ellos; desde ahí sigue el turno siguiente, en esta misma conversación.
+    # Antes una conversación con warmups se abandonaba → cada turno abría otra y repetía warmups: 2-3 generaciones
+    # y ~150-200K caracteres por turno en vez de 1 (réplica de una sesión real de 32 turnos: 73 generaciones, 5,2M).
+    covered, base = [], 0
+    if full:
+        chunks = build_chunked_queries(msgs_as_objects, tools=tools_dict, saved_out=covered)
     else:
-        query = build_query_from_messages(
-            msgs_as_objects, tools=tools_dict,
-            continuation=True
-        )
+        since = None if saved == "legacy" else saved
+        chunks = [build_query_from_messages(msgs_as_objects, tools=tools_dict, continuation=True, since=since,
+                                            no_truncate=since is not None)]
+        if since is not None and len(chunks[0]) > int(os.getenv("MIMO_MAX_QUERY_CHARS", "102000")):
+            # lo pendiente desde saved_upto ya no cabe en una query: los warmups lo guardan y el turno sigue ligero
+            from .tool_call import MIMOML_RULES
+            base = since
+            chunks = build_chunked_queries(_split_system(msgs_as_objects)[1][since:], saved_out=covered)
+            if tools_dict:
+                chunks[-1] = f"system: {MIMOML_RULES}\n" + chunks[-1]
+    query = chunks[-1]
+    warmups = len(chunks) - 1
+    warm_ok = True
+    for warmup_query in chunks[:-1]:
+        try:
+            await _send_warmup(client, warmup_query, model, conv_id)
+            print(f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}")
+        except Exception as e:
+            warm_ok = False
+            print(f"[QueryGuard] Warmup chunk failed: {e}")
+            break
+    if warmups:
+        # warmup fallido o historial comprimido: no se sabe qué guardó MiMo → conversación descartada
+        _set_saved_upto(account.user_id, conv_id,
+                        base + covered[0] if warm_ok and not compressed else _SESSION_BROKEN)
+
+    def _mark_saved():
+        _set_saved_upto(account.user_id, conv_id, n_hist + 1)  # + la respuesta del modelo
 
     # ── 工具名（用于后续提取） ──
     tool_names = get_tool_names(tools_dict) if tools_dict else None
+    _dbg("req", conv=conv_id, new=conv_is_new, acct=account.user_id, msg_id=msg_id, model=model, stream=stream,
+         n_msgs=len(msgs_as_objects), roles="".join(m.role[0] for m in msgs_as_objects), tools=len(tools_dict or []),
+         max_tokens=body.get("max_tokens"), system_head=str(body.get("system"))[:200],
+         last=[[m.role, str(m.content)[:400]] for m in msgs_as_objects[-3:]],
+         full=full, saved_upto=saved, warmups=warmups, query_len=len(query))
 
     # ═══════════════════════════════════════════════════════════
     # 流式
     # ═══════════════════════════════════════════════════════════
     if stream:
         async def _wrap():
-            mimo_gen = stream_chat(client, query, False, model, multi_medias=multi_medias, conversation_id=conv_id,
-                                   tool_names=tool_names)
-            async for event in _anthropic_stream_think_wrapper(
-                mimo_gen, model, msg_id, tool_names=tool_names,
-            ):
-                yield event
+            async def _observe(gen):
+                async for it in gen:
+                    if it.get("type") == "turn_saved":
+                        _mark_saved()
+                    yield it
+
+            mimo_gen = _observe(stream_chat(client, query, False, model, multi_medias=multi_medias, conversation_id=conv_id,
+                                            tool_names=tool_names))
+            sent, err = [], None
+            try:
+                async for event in _anthropic_stream_think_wrapper(
+                    mimo_gen, model, msg_id, tool_names=tool_names,
+                ):
+                    sent.append(event)
+                    yield event
+            except BaseException as e:  # incluye desconexión del cliente
+                err = repr(e)[:1000]
+                raise
+            finally:
+                _dbg("resp", conv=conv_id, msg_id=msg_id, error=err,
+                     sse="".join(x if isinstance(x, str) else x.decode(errors="replace") for x in sent)[-60000:])
 
         return StreamingResponse(
             _wrap(),
@@ -592,6 +664,7 @@ async def anthropic_messages(
         content, think_content, usage, _ = await client.call_api(
             query, False, model, multi_medias=multi_medias, conversation_id=conv_id,
         )
+        _mark_saved()  # sin stream MiMo responde completo → guarda el turno
 
         # 保存用量
         if usage:

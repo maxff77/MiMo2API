@@ -22,6 +22,11 @@ TOKEN_THRESHOLD = 150000
 SESSION_TTL = 3 * 86400
 # 每个账号最多保留的会话数
 MAX_SESSIONS_PER_ACCOUNT = 20
+# saved_upto: conversación con warmups guardados pero el turno final cortado → no se reutiliza
+BROKEN = -1
+# Prompts fijos de las peticiones auxiliares de Claude Code 2.1.337 (sacados del binario): away_summary, agent_summary
+CLAUDE_CODE_AUX_PROMPTS = ("The user stepped away and is coming back. Recap",
+                           "Describe your most recent action in 3-5 words")
 
 
 def _load() -> dict:
@@ -37,6 +42,15 @@ def _save(data: dict) -> None:
     SESSION_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _content_text(content) -> str:
+    """Claude Code manda el último mensaje como lista de bloques (para colgarle cache_control) y, en el request
+    siguiente, el mismo mensaje como texto plano. Con str(content) la huella cambiaba: tras cada mensaje corto
+    respondido con una herramienta se abría otra conversación con todo reenviado (sesión real, 3-4 min por turno)."""
+    if isinstance(content, list) and content and all(isinstance(b, dict) and b.get('type') == 'text' for b in content):
+        return "".join(b.get('text') or '' for b in content)
+    return str(content)
+
+
 def _fingerprint(messages: list) -> str:
     """计算消息列表的 SHA256 指纹。
 
@@ -50,7 +64,7 @@ def _fingerprint(messages: list) -> str:
     content = json.dumps([
         {
             "role": getattr(m, 'role', ''),
-            "content": str(getattr(m, 'content', ''))[:200],
+            "content": _content_text(getattr(m, 'content', ''))[:200],
         }
         for m in recent
     ], sort_keys=True)
@@ -83,7 +97,7 @@ def _is_continuation(messages: list, stored_fingerprint: str) -> int:
     return 0
 
 
-def _best_match(sessions: list, messages: list, model: str) -> tuple:
+def _best_match(sessions: list, messages: list, model: str, client_session: str = None) -> tuple:
     """(session, (匹配条数, last_used)) or (None, None).
 
     同一个开场消息（比如重复跑同一个 /命令）会留下多条同指纹会话：取匹配最长的，平局取最近用过的。
@@ -93,6 +107,12 @@ def _best_match(sessions: list, messages: list, model: str) -> tuple:
     for s in sessions:
         if s.get('model') != model or not s.get('fingerprint'):
             continue
+        if s.get('client_session') != client_session:
+            # La huella mira 200 caracteres por mensaje y el 1º de toda sesión de Claude Code empieza igual
+            # (el CLAUDE.md): sin esto un turno nuevo se metió en la conversación de otra sesión de ayer.
+            continue
+        if s.get('saved_upto') == BROKEN:
+            continue  # MiMo guardó solo los warmups de un turno cortado: reenviar todo ahí duplicaría system+tools
         if s.get('prompt_tokens', 0) > TOKEN_THRESHOLD:
             continue  # 超限 → 清屏，不再复用
         if time.time() - s.get('last_used', 0) >= SESSION_TTL:
@@ -103,7 +123,7 @@ def _best_match(sessions: list, messages: list, model: str) -> tuple:
     return best, best_key
 
 
-def find_account(messages: list, model: str):
+def find_account(messages: list, model: str, client_session: str = None):
     """Which account's MiMo conversation these messages continue (user_id), or None.
 
     conversationId 属于某个账号，续接只发增量：轮询换号会把同一对话拆到两个 MiMo 会话，
@@ -111,7 +131,7 @@ def find_account(messages: list, model: str):
     """
     found, found_key = None, None
     for key, sessions in _load().items():
-        _, k = _best_match(sessions, messages, model)
+        _, k = _best_match(sessions, messages, model, client_session)
         if k and (found_key is None or k > found_key):
             found, found_key = key.removeprefix("account_"), k
     return found
@@ -121,8 +141,9 @@ def get_or_create_session(
     account_id: str,
     messages: list,
     model: str = "mimo-v2.5-pro",
+    client_session: str = None,
 ) -> tuple:
-    """获取或创建会话。
+    """获取或创建会话。client_session = X-Claude-Code-Session-Id (o None para otros clientes).
 
     Args:
         account_id: 账号标识（如 user_id）
@@ -141,14 +162,23 @@ def get_or_create_session(
 
     if not current_fp:
         # 空消息 → 全新的会话
-        return _create_new(key, model, sessions, db)
+        return _create_new(key, model, sessions, db, client_session)
 
     now = time.time()
 
     # 清理过期会话
     sessions = [s for s in sessions if now - s.get('last_used', 0) < SESSION_TTL]
 
-    best, _ = _best_match(sessions, messages, model)
+    best, key_ = _best_match(sessions, messages, model, client_session)
+    tail = [m for m in messages if getattr(m, 'role', '') != 'system'][key_[0]:] if best else []
+    aux = bool(tail) and _content_text(getattr(tail[-1], 'content', '')).startswith(CLAUDE_CODE_AUX_PROMPTS)
+    if tail and (aux or not any(getattr(m, 'role', '') == 'assistant' for m in tail)):
+        # Fork, no turno: un turno real trae la respuesta anterior del modelo antes de lo nuevo; un fork solo cuelga
+        # un mensaje de usuario a lo ya enviado (Claude Code: "Describe your most recent action in 3-5 words" a un
+        # subagente, querySource agent_summary), o es el resumen al volver de una pausa (away_summary, que sí trae
+        # la respuesta del modelo). Entraba en la conversación, le cambiaba la huella y el siguiente turno real abría
+        # otra con todo reenviado. Va a una conversación desechable que no se registra.
+        return uuid.uuid4().hex[:32], True
     if best:
         # 复用会话：更新指纹和最后使用时间
         best['fingerprint'] = current_fp
@@ -157,10 +187,10 @@ def get_or_create_session(
         return best['conversation_id'], False
 
     # 没有匹配的会话 → 创建新会话
-    return _create_new(key, model, sessions, db)
+    return _create_new(key, model, sessions, db, client_session)
 
 
-def _create_new(key: str, model: str, sessions: list, db: dict) -> tuple:
+def _create_new(key: str, model: str, sessions: list, db: dict, client_session: str = None) -> tuple:
     """创建新会话并持久化。"""
     now = time.time()
     conv_id = uuid.uuid4().hex[:32]
@@ -170,6 +200,8 @@ def _create_new(key: str, model: str, sessions: list, db: dict) -> tuple:
         'conversation_id': conv_id,
         'fingerprint': current_fp,
         'prompt_tokens': 0,
+        'saved_upto': None,  # nada guardado todavía en MiMo (ver get_saved_upto)
+        'client_session': client_session,
         'model': model,
         'created': now,
         'last_used': now,
@@ -258,3 +290,26 @@ def remove_session(account_id: str, conversation_id: str) -> None:
     sessions = db.get(key, [])
     db[key] = [s for s in sessions if s.get("conversation_id") != conversation_id]
     _save(db)
+
+
+def get_saved_upto(account_id: str, conversation_id: str):
+    """Hasta qué mensaje (índice tras el system inicial) tiene MiMo guardada esta conversación.
+
+    None = nada guardado (conversación vacía): hay que mandar todo. int = mandar desde ahí.
+    "legacy" = sesión de antes de este campo: se usa la heurística vieja (lo que va tras el último assistant).
+    MiMo solo guarda un turno si su stream se lee hasta el final; el proxy lo corta en cada llamada nativa del
+    modelo, y ese turno se pierde entero (la pregunta y la llamada). Sin esto el modelo olvidaba la tarea.
+    """
+    for s in _load().get(f"account_{account_id}", []):
+        if s['conversation_id'] == conversation_id:
+            return s.get('saved_upto', "legacy")
+    return None
+
+
+def set_saved_upto(account_id: str, conversation_id: str, value) -> None:
+    db = _load()
+    for s in db.get(f"account_{account_id}", []):
+        if s['conversation_id'] == conversation_id:
+            s['saved_upto'] = value
+            _save(db)
+            return

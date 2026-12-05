@@ -231,10 +231,10 @@ class ConfigManager:
             self.account_idx += 1
             return account
 
-    def get_account_for(self, messages: list, model: str) -> Optional[MimoAccount]:
+    def get_account_for(self, messages: list, model: str, client_session: str = None) -> Optional[MimoAccount]:
         """Continuación → la cuenta dueña de esa conversación MiMo; conversación nueva → round-robin."""
         from .session_store import find_account
-        uid = find_account(messages, model)
+        uid = find_account(messages, model, client_session)
         with self.lock:
             # mismo pool que get_next_account: dueño inválido (401) → otra cuenta → conversación nueva con historial completo
             pool = [a for a in self.config.mimo_accounts if a.is_valid] or self.config.mimo_accounts

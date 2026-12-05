@@ -146,7 +146,21 @@ def _serialize_tool_calls(tool_calls: list) -> str:
     return "<|MiMoML|tool_calls>\n" + "\n".join(tc_lines) + "\n</|MiMoML|tool_calls>"
 
 
-def _format_tool_result(content: str, tool_call_id: str = "", name: str = "") -> str:
+def _tool_calls_by_id(messages: list) -> dict:
+    """id → (nombre, argumentos) de las llamadas del asistente. El tool_result de Anthropic solo trae el id."""
+    out = {}
+    for msg in messages:
+        for tc in getattr(msg, "tool_calls", None) or []:
+            fn = _safe_nested_get(tc, "function") or {}
+            args = _safe_nested_get(fn, "arguments", default="") or ""
+            out[_safe_nested_get(tc, "id", default="")] = (
+                _safe_nested_get(fn, "name", default="") or "",
+                args if isinstance(args, str) else _json.dumps(args, ensure_ascii=False),
+            )
+    return out
+
+
+def _format_tool_result(content: str, tool_call_id: str = "", name: str = "", args: str = "") -> str:
     """工具结果统一格式 — antml 方言的 <function_results> 块。
 
     旧格式 `[tool_result id=xxx]` 模型不认识（实测思考链报"结果没传过来"后循环重调）；
@@ -156,7 +170,10 @@ def _format_tool_result(content: str, tool_call_id: str = "", name: str = "") ->
     clean = clean.replace("]]>", "]]&gt;")
     id_attr = f' id="{tool_call_id}"' if tool_call_id else ""
     name_attr = f' name="{name}"' if name else ""
-    return f"<function_results>\n<result{id_attr}{name_attr}><![CDATA[{clean}]]></result>\n</function_results>"
+    # nombre + argumentos: el modelo hizo la llamada nativa en su razonamiento y MiMo le contestó "工具调用失败";
+    # sin esto atribuía el resultado real a la llamada anterior (Read beta.txt leído como salida de ls)
+    input_attr = f" input='{args[:500]}'" if args else ""
+    return f"<function_results>\n<result{id_attr}{name_attr}{input_attr}><![CDATA[{clean}]]></result>\n</function_results>"
 
 
 def _safe_nested_get(obj, *keys, default=None):
@@ -422,6 +439,7 @@ def build_query_from_messages(
     passthrough: bool = False,
     continuation: bool = False,
     no_truncate: bool = False,
+    since: int = None,
 ) -> str:
     """从消息列表构建查询字符串。
 
@@ -439,6 +457,7 @@ def build_query_from_messages(
     query_parts = []
     # non_system_msgs 仍含对话中段的 system（hook 输出），按原位渲染为 "system: ..."
     system_text, non_system_msgs = _split_system(messages)
+    calls = _tool_calls_by_id(messages)
 
     # continuation 模式：默认只取最后一条 user 消息
     # （MiMo 服务端通过 conversationId 已有上下文）
@@ -446,7 +465,11 @@ def build_query_from_messages(
     # 重发 user 问题会被当成"用户重复提问"→ 拿不到结果就循环重调工具（RikkaHub 实测）
     # 只发上次 assistant 之后的新消息（尾部工具结果 / 新问题）。曾取全历史所有 role=tool：
     # 工具用过一次后，用户的新问题被丢、旧工具结果每轮重发（Claude Code 实测）
-    if continuation and non_system_msgs:
+    # since = hasta dónde guardó MiMo (session_store.get_saved_upto): manda todo lo que le falta, incluido un turno
+    # cortado en una llamada nativa (MiMo no lo guardó). >= len = reintento idéntico → heurística de abajo.
+    if continuation and since is not None and 0 <= since < len(non_system_msgs):
+        non_system_msgs = non_system_msgs[since:]
+    elif continuation and non_system_msgs:
         last_asst = max((i for i, m in enumerate(non_system_msgs) if m.role == "assistant"), default=-1)
         tail = non_system_msgs[last_asst + 1:] if last_asst >= 0 else []
         if tail:
@@ -476,7 +499,8 @@ def build_query_from_messages(
 
         if role == "tool":
             tool_call_id = getattr(msg, 'tool_call_id', '') or ''
-            content = _format_tool_result(content, tool_call_id, getattr(msg, 'name', '') or '')
+            name, args = calls.get(tool_call_id, ("", ""))
+            content = _format_tool_result(content, tool_call_id, getattr(msg, 'name', '') or name, args)
 
         query_parts.append(f"{role}: {content}")
 
@@ -535,8 +559,12 @@ def build_chunked_queries(
     messages: list,
     tools: list = None,
     passthrough: bool = False,
+    saved_out: list = None,
 ) -> list:
     """当全量 query 超限时，按消息边界拆分成多个 chunk。
+
+    saved_out: si se pasa una lista, se le añade cuántos mensajes (tras el system inicial) quedan enteros en los
+    chunks previos al último. MiMo guarda esos chunks (se leen hasta el final) aunque el último se corte.
 
     每个 chunk 包含 system + tools + 一部分历史消息，均在限制内。
     调用方按顺序发送 chunk，MiMo 通过 conversationId 累积上下文。
@@ -551,6 +579,7 @@ def build_chunked_queries(
 
     # 提取 system 和 tool prompt（non_system_msgs 仍含对话中段的 system）
     system_text, non_system_msgs = _split_system(messages)
+    calls = _tool_calls_by_id(messages)
 
     if tools:
         tool_prompt = build_tool_prompt(tools, passthrough=passthrough)
@@ -563,6 +592,8 @@ def build_chunked_queries(
     # 先试整体构建（不做截断，让 build_chunked_queries 自己拆分）
     full_query = build_query_from_messages(messages, tools=tools, passthrough=passthrough, no_truncate=True)
     if len(full_query) <= MAX_QUERY_CHARS:
+        if saved_out is not None:
+            saved_out.append(0)
         return [full_query]
 
     # 需要拆分：把 non_system_msgs 转成 "role: content" 字符串列表
@@ -576,7 +607,8 @@ def build_chunked_queries(
             content = _serialize_tool_calls(msg.tool_calls)
         if msg.role == "tool":
             tool_call_id = getattr(msg, 'tool_call_id', '') or ''
-            content = _format_tool_result(content, tool_call_id, getattr(msg, 'name', '') or '')
+            name, args = calls.get(tool_call_id, ("", ""))
+            content = _format_tool_result(content, tool_call_id, getattr(msg, 'name', '') or name, args)
         msg_strs.append(f"{msg.role}: {content}")
 
     # 按消息边界拆分 — system prompt 只在第一个 chunk 注入
@@ -586,6 +618,7 @@ def build_chunked_queries(
     current_len = 0
     first_chunk = True
     suffix = "\n\n（内容未完，请不要回复，等待后续内容）"
+    n_done = 0  # mensajes ya enteros en chunks previos
 
     # system 占一半以上预算时单独分段先发；否则首个 chunk 的 chunk_budget 可能 ≤0 → 下方 while 死循环吃光内存
     if sys_len + 1 > available // 2:
@@ -594,7 +627,7 @@ def build_chunked_queries(
             chunks.append(system_prefix[i:i + step] + suffix)
         first_chunk = False
 
-    for ms in msg_strs:
+    for i, ms in enumerate(msg_strs):
         part_len = len(ms) + 1  # +1 for \n
         # 第一个 chunk 需要预留 system 空间
         chunk_available = available - (sys_len + 1 if first_chunk else 0)
@@ -602,8 +635,9 @@ def build_chunked_queries(
             # 单条消息本身就超限 → 按字符拆成多段
             if current_parts:
                 prefix = system_prefix if first_chunk else ""
-                chunks.append(prefix + "\n".join(current_parts))
+                chunks.append(prefix + "\n".join(current_parts) + suffix)
                 first_chunk = False
+                n_done = i
                 current_parts = []
                 current_len = 0
             # 拆分这条超长消息
@@ -624,10 +658,12 @@ def build_chunked_queries(
                     current_len = len(role_prefix) + len(segment) + 1
                 pos += chunk_budget
         elif current_parts and current_len + part_len > chunk_available:
-            # 当前 chunk 满了，保存并开始新 chunk
+            # 当前 chunk 满了，保存并开始新 chunk。也带 suffix：没有的话模型会回答这段半截上下文
+            # （带工具时常是原生调用 → 上游内置通道失败、模型反复重试，预热一段就几十秒）
             prefix = system_prefix if first_chunk else ""
-            chunks.append(prefix + "\n".join(current_parts))
+            chunks.append(prefix + "\n".join(current_parts) + suffix)
             first_chunk = False
+            n_done = i
             current_parts = [ms]
             current_len = part_len
         else:
@@ -639,6 +675,8 @@ def build_chunked_queries(
         chunks.append(prefix + "\n".join(current_parts))
 
     final = [c for c in chunks if c.strip()]
+    if saved_out is not None:
+        saved_out.append(n_done)
     if tools and len(final) > 1:
         from .tool_call import MIMOML_RULES
         final[-1] = f"system: {MIMOML_RULES}\n" + final[-1]

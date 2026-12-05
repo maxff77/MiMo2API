@@ -156,6 +156,23 @@ def test_anthropic_mid_conversation_system_blocks_become_plain_text():
     assert ob["messages"][-1] == {"role": "system", "content": "HOOK\nlinea 2\notro"}, ob["messages"][-1]
 
 
+def test_tool_result_names_the_call_it_answers():
+    """El resultado iba sin nombre ni argumentos: el modelo hace la llamada nativa en su razonamiento, el canal
+    interno de MiMo le contesta "工具调用失败", y al llegar el resultado real lo atribuía a la llamada anterior
+    (leyó 'ciruela' de Read beta.txt como la salida de ls, Claude Code real)."""
+    from app.anthropic import convert_request
+    use = lambda i, name, inp: {"role": "assistant", "content": [{"type": "tool_use", "id": i, "name": name, "input": inp}]}
+    res = lambda i, out: {"role": "user", "content": [{"type": "tool_result", "tool_use_id": i, "content": out}]}
+    ob = convert_request({"messages": [{"role": "user", "content": "lee el archivo b"},
+                                       use("c1", "Bash", {"command": "ls"}), res("c1", "beta.txt"),
+                                       use("c2", "Read", {"file_path": "/d/beta.txt"}), res("c2", "ciruela")], "max_tokens": 1})
+    msgs = [M(**m) for m in ob["messages"]]
+    q = build_query_from_messages(msgs, tools=BIG_TOOLS[:1], continuation=True)
+    assert 'name="Read"' in q and "/d/beta.txt" in q and "ciruela" in q, q[-300:]
+    q = "".join(build_chunked_queries(msgs, tools=BIG_TOOLS[:1]))
+    assert 'name="Bash"' in q and 'name="Read"' in q, q[-400:]
+
+
 def test_anthropic_tool_result_keeps_accompanying_text():
     from app.anthropic import convert_request
     ob = convert_request({"messages": [
@@ -191,7 +208,7 @@ NATIVE = [{"id": "call_1", "type": "function", "function": {"name": "Bash", "arg
 
 class FakeClient:
     def __init__(self, *responses):
-        self.responses, self.calls, self.read_after_call = list(responses), [], False
+        self.responses, self.calls, self.read_after_call, self.done = list(responses), [], False, False
 
     async def stream_api(self, query, thinking, model, multi_medias=None, conversation_id=None, reasoning_effort=None):
         self.calls.append((query, conversation_id))
@@ -201,6 +218,7 @@ class FakeClient:
                 self.read_after_call = True
             seen_call = seen_call or item["type"] == "tool_calls"
             yield item
+        self.done = True
 
 
 def test_native_tool_call_becomes_tool_use():
@@ -209,6 +227,16 @@ def test_native_tool_call_becomes_tool_use():
     text, uses = _collect(stream_chat(fake, "q", False, "m", conversation_id="c1", tool_names=CC_TOOLS), CC_TOOLS)
     assert [(u["name"], u["input"]) for u in uses] == [("Bash", {"command": "git remote -v && ls -la", "run_in_background": False})], uses
     assert text == "" and not fake.read_after_call, (text, fake.read_after_call)
+    # el corte se marca: MiMo no guarda ese turno y el siguiente debe reenviarlo
+    items = asyncio.run(_items(stream_chat(FakeClient([{"type": "tool_calls", "calls": NATIVE}, {"type": "text", "content": "x"}]),
+                                           "q", False, "m", tool_names=CC_TOOLS)))
+    assert [i["type"] for i in items] == ["tool_calls", "turn_cut"], items
+    items = asyncio.run(_items(stream_chat(FakeClient([{"type": "text", "content": "hola"}]), "q", False, "m", tool_names=CC_TOOLS)))
+    assert [i["type"] for i in items] == ["text", "turn_saved"], items
+
+
+async def _items(gen):
+    return [i async for i in gen]
 
 
 def test_native_call_to_unknown_tool_is_ignored():

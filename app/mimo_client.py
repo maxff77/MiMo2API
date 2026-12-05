@@ -5,12 +5,18 @@ import os
 import uuid
 import httpx
 import asyncio
+import time
 import traceback
 from typing import Optional, Tuple, AsyncIterator
 from .config import MimoAccount
+from .debug_log import log as _dbg, summarize as _summarize
 
 # ─── 重试配置 ─────────────────────────────────────────────
 MAX_RETRIES = 3
+# 401 = cookie caducada; 451/461 = cuenta bloqueada por MiMo (temporal/permanente, "永久封禁"). Con cualquiera la
+# cuenta deja de servir: fuera del pool. Antes solo 401 → una cuenta bloqueada seguía recibiendo su conversación
+# (afinidad de cuenta) y Claude Code reintentó 110 veces en 9 h sin respuesta (sesión real).
+DEAD_ACCOUNT_STATUS = (401, 451, 461)
 RETRY_BASE_DELAY = 1.0
 RETRY_MAX_DELAY = 10.0
 
@@ -27,7 +33,12 @@ async def stream_chat(client, query, thinking, model, multi_medias=None,
     正文、usage、citations 原样透传。
     给了 tool_names 时：模型在思考里发的原生调用（上游 toolCalls 事件）就是真调用 → 产出
     {"type":"tool_calls"} 后停止读上游。不停的话上游拿自家内置工具执行它 → "工具调用失败"，
-    模型反复重试后放弃（Claude Code 实测）。
+    模型反复重试（实测一轮 10 次 / 60 s 以上）。
+
+    最后一项是标记（没有 content，各消费方都会跳过）：
+      {"type":"turn_cut"}   在原生调用处断开 → MiMo 不保存这一轮（问题和调用都丢，实测）
+      {"type":"turn_saved"} 上游读到结尾 → MiMo 已保存这一轮
+    路由据此记录会话里 MiMo 真正存到哪一条消息，下一轮补发缺的部分（session_store.saved_upto）。
     """
     in_think = False
     async for item in client.stream_api(
@@ -47,6 +58,7 @@ async def stream_chat(client, query, thinking, model, multi_medias=None,
             if in_think:
                 yield {"type": "text", "content": THINK_CLOSE}
             yield {"type": "tool_calls", "calls": calls}
+            yield {"type": "turn_cut"}
             return
         if kind == "reasoning":
             piece = item.get("content") or ""
@@ -69,6 +81,7 @@ async def stream_chat(client, query, thinking, model, multi_medias=None,
         yield item
     if in_think:
         yield {"type": "text", "content": THINK_CLOSE}
+    yield {"type": "turn_saved"}
 
 
 class MimoApiError(Exception):
@@ -229,9 +242,9 @@ class MimoClient:
                 return await self._call_api_once(query, thinking, model, multi_medias, attachments, conversation_id, reasoning_effort)
             except MimoApiError as e:
                 last_error = e
-                if e.status_code == 401:
-                    self.account.is_valid = False  # cookie caducada → get_next_account la salta
-                if e.status_code in (401, 403, 404):
+                if e.status_code in DEAD_ACCOUNT_STATUS:
+                    self.account.is_valid = False  # get_next_account / get_account_for la saltan
+                if e.status_code in (403, 404, *DEAD_ACCOUNT_STATUS):
                     raise
                 if attempt < MAX_RETRIES - 1:
                     delay = min(RETRY_BASE_DELAY * (2 ** attempt), RETRY_MAX_DELAY)
@@ -246,6 +259,17 @@ class MimoClient:
         raise last_error
 
     async def _call_api_once(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None) -> Tuple[str, str, dict]:
+        rec, t0, err = [], time.time(), None
+        try:
+            return await self._call_api_raw(query, thinking, model, multi_medias, attachments, conversation_id, reasoning_effort, rec)
+        except BaseException as e:
+            err = repr(e)[:1000]
+            raise
+        finally:
+            _dbg("up", kind="call", conv=conversation_id, acct=self.account.user_id, model=model,
+                 secs=round(time.time() - t0, 1), error=err, query=query, **_summarize(rec, t0))
+
+    async def _call_api_raw(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None, rec: list = None) -> Tuple[str, str, dict]:
         """
         调用Mimo API（非流式）单次执行
 
@@ -267,6 +291,8 @@ class MimoClient:
                 json=body
             )
 
+            if rec is not None:
+                rec.append(("_http", {"status": response.status_code}, time.time()))
             if response.status_code != 200:
                 raise MimoApiError(response.status_code, response.text)
 
@@ -276,7 +302,7 @@ class MimoClient:
             usage = {"promptTokens": 0, "completionTokens": 0}
             splitter = FastchatSplitter() if fastchat else None
 
-            async for event, payload in self._iter_events(response):
+            async for event, payload in self._iter_events(response, rec):
                 if event == "error":
                     raise MimoApiError(502, json.dumps(payload, ensure_ascii=False))
                 if event == "message" and isinstance(payload, dict):
@@ -349,7 +375,7 @@ class MimoClient:
         return []
 
     @staticmethod
-    async def _iter_events(response):
+    async def _iter_events(response, rec=None):
         """解析 v3 SSE：`id:` / `event:` / `data:` 三段式，按事件名逐个产出。
 
         事件名：dialogId / message / usage / finish / search / error。
@@ -374,10 +400,24 @@ class MimoClient:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
                 continue
+            if rec is not None:
+                rec.append((event or "message", payload, time.time()))
             yield (event or "message"), payload
             event = None
 
     async def stream_api(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None) -> AsyncIterator[dict]:
+        rec, t0, err = [], time.time(), None
+        try:
+            async for item in self._stream_api_raw(query, thinking, model, multi_medias, attachments, conversation_id, reasoning_effort, rec):
+                yield item
+        except BaseException as e:  # GeneratorExit = el llamador dejó de leer (p. ej. en la 1ª toolCall)
+            err = repr(e)[:1000]
+            raise
+        finally:
+            _dbg("up", kind="stream", conv=conversation_id, acct=self.account.user_id, model=model,
+                 secs=round(time.time() - t0, 1), error=err, query=query, **_summarize(rec, t0))
+
+    async def _stream_api_raw(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None, rec: list = None) -> AsyncIterator[dict]:
         """
         调用Mimo API（流式，v3 协议）
 
@@ -399,15 +439,17 @@ class MimoClient:
                 cookies=self._create_cookies(),
                 json=body
             ) as response:
+                if rec is not None:
+                    rec.append(("_http", {"status": response.status_code}, time.time()))
                 if response.status_code != 200:
                     error_body = await response.aread()
-                    if response.status_code == 401:
+                    if response.status_code in DEAD_ACCOUNT_STATUS:
                         self.account.is_valid = False
                     raise MimoApiError(response.status_code, error_body.decode(errors="replace"))
 
                 splitter = FastchatSplitter() if fastchat else None
 
-                async for event, payload in self._iter_events(response):
+                async for event, payload in self._iter_events(response, rec):
                     if event == "error":
                         raise MimoApiError(502, json.dumps(payload, ensure_ascii=False))
                     if event == "message" and isinstance(payload, dict):
