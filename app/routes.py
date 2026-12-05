@@ -19,16 +19,16 @@ from .models import (
     OpenAIDelta, OpenAIUsage, ParseCurlRequest, TestAccountRequest
 )
 from .config import config_manager, MimoAccount
-from .mimo_client import MimoClient, MimoApiError, stream_chat
-from .utils import parse_curl, build_query_from_messages, build_chunked_queries, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo
+from .mimo_client import MimoClient, MimoApiError, stream_chat, send_warmup
+from .utils import parse_curl, build_query_from_messages, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo
 from .context_compressor import compress_messages, truncate_messages, should_compress
+from .continuity import next_query
 from .tool_call import extract_tool_call, normalize_tool_call, get_tool_names, clean_tool_text  # build_tool_prompt unused
 from .tool_sieve import StreamSieve
 from .usage_store import add_usage as _add_usage, get_usage as _get_usage, clear_usage as _clear_usage
 from .session_store import (
-    get_or_create_session as _get_or_create_session,
     update_tokens as _update_session_tokens,
-    update_fingerprint as _update_session_fingerprint,
+    set_saved_upto as _set_saved_upto,
     get_expired_sessions as _get_expired_sessions,
     remove_session as _remove_session,
 )
@@ -470,6 +470,7 @@ async def chat_completions(
     request: OpenAIRequest,
     authorization: Optional[str] = Header(None),
     x_api_key: Optional[str] = Header(None, alias="x-api-key"),
+    client_session: Optional[str] = Header(None, alias="x-claude-code-session-id"),
 ):
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
@@ -495,10 +496,6 @@ async def chat_completions(
     #         pass
     # except Exception:
     #     pass
-
-    account = config_manager.get_account_for(request.messages, request.model)  # 续接会话用会话所属账号
-    if not account:
-        raise HTTPException(status_code=503, detail={"error": {"message": "no mimo account"}})
 
     # 转换 tools 为字典列表
     tools_dict = [t.dict() if hasattr(t, 'dict') else t for t in request.tools] if request.tools else None
@@ -563,74 +560,58 @@ async def chat_completions(
             if media_obj:
                 multi_medias.append(media_obj)
 
-    # 构建查询
+    # ── Conversation continuity: la ruta solo ejecuta el plan (ADR-0001) ──
+    # El header de sesión separa conversaciones de sesiones paralelas de Claude Code.
     passthrough_mode = request.passthrough or config_manager.config.tools_passthrough
 
     # 思考强度纯透传：客户端传了才开启并写入 modelConfig
     reasoning_effort = (request.reasoning_effort or "").strip().lower() or None
     thinking = bool(reasoning_effort)
-    client = MimoClient(account)
 
-    # 会话管理：通过消息指纹续接 MiMo conversationId
-    conv_id, conv_is_new = _get_or_create_session(
-        account.user_id, request.messages, request.model
+    async def _compress(msgs, acct):
+        # El modo es política de la ruta; continuidad decide cuándo comprimir (full + umbral)
+        if config_manager.config.compression_mode == "compress":
+            _, out = await compress_messages(msgs, effective_model, MimoClient(acct))
+            return out
+        return truncate_messages(msgs)
+
+    plan = await next_query(
+        request.messages, effective_model, tools_dict, client_session,
+        compress=_compress, passthrough=passthrough_mode,
     )
-    # 立即用当前消息更新指纹（对新会话：设置初值；对已有会话：更新续接后的指纹）
-    _update_session_fingerprint(account.user_id, conv_id, request.messages)
+    if plan.account is None:
+        raise HTTPException(status_code=503, detail={"error": {"message": "no mimo account"}})
+    account = plan.account
+    conv_id = plan.conversation_id
+    conv_is_new = plan.is_new
 
-    # 续接会话时只发增量消息（MiMo 服务端已有 conversationId 上下文）
-    # 新会话时构建全量 query，超长则根据模式裁剪或压缩
-    needs_compression = conv_is_new and should_compress(request.messages)
+    client = MimoClient(account)
+    query = plan.query
+    # Los chunks previos al último (warmups) se leen hasta el final → MiMo los guarda aunque el último se corte
+    warm_ok = True
+    for warmup_query in plan.chunks[:-1]:
+        try:
+            await send_warmup(client, warmup_query, effective_model, conv_id)
+            print(f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}")
+        except Exception as e:
+            warm_ok = False
+            print(f"[QueryGuard] Warmup chunk failed: {e}")
+            break
+    if plan.warmups:
+        # warmup fallido o historial comprimido: no se sabe qué guardó MiMo → conversación descartada
+        _set_saved_upto(account.user_id, conv_id, plan.after_warmup_mark(warm_ok))
 
-    if not needs_compression:
-        if conv_is_new:
-            chunks = build_chunked_queries(
-                request.messages, tools=tools_dict, passthrough=passthrough_mode
-            )
-            query = chunks[-1]
-            for warmup_query in chunks[:-1]:
-                try:
-                    await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
-                    print(f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}")
-                except Exception as e:
-                    print(f"[QueryGuard] Warmup chunk failed: {e}")
-        else:
-            query = build_query_from_messages(
-                request.messages, tools=tools_dict, passthrough=passthrough_mode,
-                continuation=True
-            )
-    else:
-        # 新会话且超长：根据 compression_mode 选择处理方式
-        mode = config_manager.config.compression_mode
-        if mode == "compress":
-            # LLM 压缩模式：流式响应内部先提示再压缩
-            query = None
-        else:
-            # 裁剪模式：直接裁剪，不需要 LLM 调用
-            request.messages = truncate_messages(request.messages)
-            _update_session_fingerprint(account.user_id, conv_id, request.messages)
-            chunks = build_chunked_queries(
-                request.messages, tools=tools_dict, passthrough=passthrough_mode
-            )
-            query = chunks[-1]
-            for warmup_query in chunks[:-1]:
-                try:
-                    await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
-                except Exception as e:
-                    print(f"[QueryGuard] Warmup chunk failed: {e}")
-            needs_compression = False  # 已裁剪，不需要流式压缩
+    def _mark_saved():
+        _set_saved_upto(account.user_id, conv_id, plan.saved_mark)  # n_hist + 1: + la respuesta del modelo
 
     # 流式响应
     if request.stream:
         return StreamingResponse(
             _stream_response(client, query, thinking, effective_model, tools_dict, multi_medias, passthrough=passthrough_mode,
                              conv_id=conv_id, account_id=account.user_id,
-                             needs_compression=needs_compression,
-                             raw_messages=request.messages if needs_compression else None,
-                             raw_tools=tools_dict if needs_compression else None,
-                             raw_passthrough=passthrough_mode if needs_compression else None,
                              effective_model=effective_model,
-                             reasoning_effort=reasoning_effort),
+                             reasoning_effort=reasoning_effort,
+                             mark_saved=_mark_saved),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
@@ -640,30 +621,16 @@ async def chat_completions(
         )
 
     # 非流式响应
-    if needs_compression:
-        # 静默压缩（用户等待中，不额外提示）
-        _, request.messages = await compress_messages(request.messages, effective_model, client)
-        chunks = build_chunked_queries(
-            request.messages, tools=tools_dict, passthrough=passthrough_mode
-        )
-        query = chunks[-1]
-        for warmup_query in chunks[:-1]:
-            try:
-                await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
-            except Exception as e:
-                print(f"[QueryGuard] Warmup chunk failed: {e}")
     try:
         content, think_content, usage, citations = await client.call_api(
             query, thinking, effective_model, multi_medias, conversation_id=conv_id,
             reasoning_effort=reasoning_effort)
+        _mark_saved()  # sin stream MiMo responde completo → guarda el turno
 
         # 保存用量
         if usage:
             _add_usage(request.model, usage.get("promptTokens", 0), usage.get("completionTokens", 0))
             _update_session_tokens(account.user_id, conv_id, usage.get("promptTokens", 0))
-
-        # 首次消息：记录真实指纹
-        _update_session_fingerprint(account.user_id, conv_id, request.messages)
 
         # 清理模型输出杂质
         content = _strip_tool_result_blocks(content)
@@ -748,12 +715,9 @@ async def _stream_response(
     tools: list = None, multi_medias: list = None,
     passthrough: bool = False,
     conv_id: str = None, account_id: str = None,
-    needs_compression: bool = False,
-    raw_messages: list = None,
-    raw_tools: list = None,
-    raw_passthrough: bool = False,
     effective_model: str = None,
     reasoning_effort: str | None = None,
+    mark_saved=None,
 ):
     """流式响应生成器。
 
@@ -774,26 +738,8 @@ async def _stream_response(
     # 初始 role delta
     yield _build_chunk(msg_id, model, created=created_t, role="assistant")
 
-    # 压缩模式：先提示，再根据模式裁剪/压缩，然后重建 query
-    if needs_compression and raw_messages:
-        mode = "compress"  # 默认 LLM 压缩（裁剪模式已在 chat_completions 里处理）
-        if mode == "compress":
-            yield _build_chunk(msg_id, model, created=created_t, content="正在压缩上下文，请稍候...")
-            print(f"[ContextCompressor] 开始 LLM 压缩 {len(raw_messages)} 条消息")
-            _, compressed_msgs = await compress_messages(raw_messages, effective_model, client)
-        else:
-            yield _build_chunk(msg_id, model, created=created_t, content="正在裁剪上下文，请稍候...")
-            compressed_msgs = truncate_messages(raw_messages)
-        chunks = build_chunked_queries(
-            compressed_msgs, tools=raw_tools, passthrough=raw_passthrough
-        )
-        query = chunks[-1]
-        for warmup_query in chunks[:-1]:
-            try:
-                await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
-            except Exception as e:
-                print(f"[QueryGuard] Warmup chunk failed: {e}")
-        yield _build_chunk(msg_id, model, created=created_t, content="处理完成，正在生成回复...")
+    # La compresión ya la hizo next_query antes de abrir la respuesta (ADR-0001):
+    # el mensaje en-stream "正在压缩上下文" desaparece; el plan se construye fuera del generador.
 
     has_tools = tools is not None
 
@@ -822,6 +768,11 @@ async def _stream_response(
             ):
                 if sse_data.get("type") == "usage":
                     last_usage = sse_data
+                    continue
+                if sse_data.get("type") == "turn_saved":
+                    # MiMo guardó el turno entero → marca de continuidad (turn_cut llega después del tool_calls y no marca)
+                    if mark_saved:
+                        mark_saved()
                     continue
                 if sse_data.get("type") == "tool_calls":  # 上游原生调用（stream_chat 已按 tool_names 过滤）
                     collected_tool_calls.extend(sse_data["calls"])
@@ -953,6 +904,11 @@ async def _stream_response(
             ):
                 if sse_data.get("type") == "usage":
                     last_usage = sse_data
+                    continue
+                if sse_data.get("type") == "turn_saved":
+                    # MiMo guardó el turno entero → marca de continuidad
+                    if mark_saved:
+                        mark_saved()
                     continue
                 chunk = sse_data.get("content", "")
                 if not chunk:

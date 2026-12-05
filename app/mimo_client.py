@@ -84,6 +84,25 @@ async def stream_chat(client, query, thinking, model, multi_medias=None,
     yield {"type": "turn_saved"}
 
 
+async def send_warmup(client, query: str, model: str, conv_id: str, tries: int = 3) -> None:
+    """Manda un trozo previo y lo lee hasta el final: solo así MiMo lo guarda.
+
+    A veces el modelo ignora el "no respondas" y llama herramientas (las definiciones van en el trozo); el canal
+    interno de MiMo las falla y el modelo reintenta: 93 s y 16 llamadas medidos en un solo trozo. Al primer
+    toolCall se corta y se repite: un turno cortado no deja nada guardado, así que repetir no duplica.
+    Vive aquí (no en la ruta) para que Anthropic y OpenAI lo compartan sin import circular.
+    """
+    for _ in range(tries):
+        cut = False
+        async for item in client.stream_api(query, False, model, conversation_id=conv_id):
+            if item.get("type") == "tool_calls":
+                cut = True
+                break
+        if not cut:
+            return
+    raise RuntimeError(f"warmup: el modelo llamó herramientas en {tries} intentos")
+
+
 class MimoApiError(Exception):
     """MiMo API上游错误，携带HTTP状态码和响应体"""
     def __init__(self, status_code: int, response_body: str):

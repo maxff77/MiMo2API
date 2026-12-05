@@ -75,6 +75,7 @@ def _post_turns(script, turns, session="cc-1", accounts=("a",)):
     ScriptedClient.WARMUP_SCRIPT = []
     rt.validate_api_key = lambda auth: True
     vars(rt.config_manager).pop("get_next_account", None)
+    rt.config_manager.account_idx = 0  # round-robin arranca en la primera cuenta
     rt.config_manager.config.mimo_accounts = [
         MimoAccount(service_token="x", user_id=u, xiaomichatbot_ph="x", is_valid=True)
         for u in accounts
@@ -149,6 +150,7 @@ def test_dead_account_moves_the_conversation_on():
     accs = [MimoAccount(service_token="x", user_id=u, xiaomichatbot_ph="x", is_valid=True)
             for u in ("a", "b")]
     rt.config_manager.config.mimo_accounts = accs
+    rt.config_manager.account_idx = 0  # sin esto el paridad de turnos depende de tests previos
     http = TestClient(_app())
     t = _turns()[:2]
 
@@ -159,7 +161,7 @@ def test_dead_account_moves_the_conversation_on():
     assert r.status_code == 200, r.text
     conv1 = CALLS[-1][1]
     owner = next(a for a in rt.config_manager.config.mimo_accounts if a.user_id == "a")
-    assert not owner.is_valid is False  # la cuenta a sigue viva por ahora
+    assert owner.is_valid, "la cuenta a debe servir el turno 1 (round-robin desde 0)"
 
     owner.is_valid = False  # la cuenta dueña muere
 

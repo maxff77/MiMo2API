@@ -39,7 +39,7 @@ from .batch import (
     process_batch_requests as _anthropic_process_batch_requests,
 )
 from .batch import init_batch_storage as _anthropic_init_batch_storage
-from .mimo_client import MimoClient, MimoApiError, stream_chat
+from .mimo_client import MimoClient, MimoApiError, stream_chat, send_warmup
 from .config import config_manager
 from .models import OpenAIMessage
 from .utils import build_query_from_messages, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo
@@ -435,24 +435,6 @@ async def _anthropic_stream_think_wrapper(
 
 # ─── /v1/messages ────────────────────────────────────────────
 
-async def _send_warmup(client, query: str, model: str, conv_id: str, tries: int = 3) -> None:
-    """Manda un trozo previo y lo lee hasta el final: solo así MiMo lo guarda.
-
-    A veces el modelo ignora el "no respondas" y llama herramientas (las definiciones van en el trozo); el canal
-    interno de MiMo las falla y el modelo reintenta: 93 s y 16 llamadas medidos en un solo trozo. Al primer
-    toolCall se corta y se repite: un turno cortado no deja nada guardado, así que repetir no duplica.
-    """
-    for _ in range(tries):
-        cut = False
-        async for item in client.stream_api(query, False, model, conversation_id=conv_id):
-            if item.get("type") == "tool_calls":
-                cut = True
-                break
-        if not cut:
-            return
-    raise RuntimeError(f"warmup: el modelo llamó herramientas en {tries} intentos")
-
-
 @router.post("/v1/messages")
 async def anthropic_messages(
     request: Request,
@@ -566,7 +548,7 @@ async def anthropic_messages(
     warm_ok = True
     for warmup_query in plan.chunks[:-1]:
         try:
-            await _send_warmup(client, warmup_query, model, conv_id)
+            await send_warmup(client, warmup_query, model, conv_id)
             print(f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}")
         except Exception as e:
             warm_ok = False
