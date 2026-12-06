@@ -234,12 +234,26 @@ class ConfigManager:
     def get_account_for(self, messages: list, model: str, client_session: str = None) -> Optional[MimoAccount]:
         """Continuación → la cuenta dueña de esa conversación MiMo; conversación nueva → round-robin."""
         from .session_store import find_account
+        from .mimo_client import quota_out
         uid = find_account(messages, model, client_session)
         with self.lock:
             # mismo pool que get_next_account: dueño inválido (401) → otra cuenta → conversación nueva con historial completo
             pool = [a for a in self.config.mimo_accounts if a.is_valid] or self.config.mimo_accounts
-            owner = next((a for a in pool if uid and a.user_id == uid), None)
-        return owner or self.get_next_account()
+            owner = next((a for a in pool if uid and a.user_id == uid and not quota_out(a, model)), None)
+        if owner:
+            return owner
+        # sin cupo diario para este modelo (4004) → otra cuenta; si a todas les falta, la que toque (MiMo dirá hasta cuándo)
+        acc = None
+        for _ in range(len(self.config.mimo_accounts) or 1):
+            acc = self.get_next_account()
+            if acc is None or not quota_out(acc, model):
+                return acc
+        return acc
+
+    def has_quota(self, model: str) -> bool:
+        """Alguna cuenta válida con cupo diario para este modelo."""
+        from .mimo_client import quota_out
+        return any(a.is_valid and not quota_out(a, model) for a in self.config.mimo_accounts)
 
     def update_config(self, new_config: dict):
         """局部更新。敏感字段传入 *** / enc: / 空 时保留原值；未传入的键也保留。"""

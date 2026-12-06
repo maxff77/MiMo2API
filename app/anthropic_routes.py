@@ -435,14 +435,16 @@ async def _anthropic_stream_think_wrapper(
 
 # ─── /v1/messages ────────────────────────────────────────────
 
-def _upstream_error(e: "MimoApiError") -> JSONResponse:
-    """Error de MiMo antes de mandar nada al cliente, en formato Anthropic: 429 + retry-after si MiMo limita."""
+def _upstream_error(e: "MimoApiError", model: str) -> JSONResponse:
+    """Error de MiMo antes de mandar nada al cliente, en formato Anthropic: 429 + retry-after si MiMo limita.
+    Cupo diario agotado en esta cuenta (4004) y otra con cupo → retry-after 1: el reintento ya va a esa otra."""
     limited = e.status_code == 429
+    moved = limited and "额度已达上限" in (e.response_body or "") and config_manager.has_quota(model)
     return JSONResponse(
         status_code=429 if limited else 502,
         content={"type": "error", **_anthropic_error_response(f"MiMo API: {e.response_body[:200]}",
                                                               "rate_limit_error" if limited else "api_error")},
-        headers={"retry-after": "60"} if limited else None,
+        headers={"retry-after": "1" if moved else "60"} if limited else None,
     )
 
 
@@ -569,7 +571,7 @@ async def anthropic_messages(
         # warmup fallido o historial comprimido: no se sabe qué guardó MiMo → conversación descartada
         _set_saved_upto(account.user_id, conv_id, plan.after_warmup_mark(warm_ok))
     if upstream:
-        return _upstream_error(upstream)  # MiMo no responde: no gastar la query final en lo mismo
+        return _upstream_error(upstream, model)  # MiMo no responde: no gastar la query final en lo mismo
 
     def _mark_saved():
         _set_saved_upto(account.user_id, conv_id, plan.saved_mark)  # n_hist + 1: + la respuesta del modelo
@@ -602,7 +604,7 @@ async def anthropic_messages(
             first = []
         except MimoApiError as e:
             _dbg("resp", conv=conv_id, msg_id=msg_id, error=repr(e)[:1000], sse="")
-            return _upstream_error(e)
+            return _upstream_error(e, model)
 
         async def _primed():
             for it in first:

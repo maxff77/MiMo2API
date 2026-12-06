@@ -401,6 +401,67 @@ def test_last_chunk_with_restated_rules_stays_under_the_limit():
         del os.environ["MIMO_MAX_QUERY_CHARS"]
 
 
+def test_daily_quota_moves_the_conversation_to_an_account_with_quota():
+    """429 code 4004 "今日 Token 额度已达上限" = cupo diario de ESA cuenta para ESE modelo (6 dic: la …5550 sin cupo de
+    ultra, flash sí; otras 6 cuentas con cupo). La conversación seguía atada a la cuenta dueña y Claude Code reintentaba
+    300 veces contra el mismo 429 hasta las 0:00 UTC+8 (sesión real). MimoClient real, HTTP falso."""
+    import json as _j
+    import app.mimo_client as mc
+    ULTRA, BODY = "mimo-v2.6-pro-ultraspeed-studio", '{"code":4004,"msg":"今日 Token 额度已达上限，次日 0 点（UTC+8）恢复","data":null}'
+    seen = []
+
+    class Resp:
+        def __init__(self, status):
+            self.status_code = status
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        async def aread(self):
+            return BODY.encode()
+        async def aiter_lines(self):
+            yield "event: message"
+            yield "data: " + _j.dumps({"type": "text", "content": "<think>\x00x</think>\x00listo"})
+
+    class HTTP:
+        def __init__(self, **k):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        def stream(self, method, url, **k):
+            uid = k["cookies"]["userId"]
+            seen.append((uid, k["json"]["query"]))
+            return Resp(429 if uid == "a" and sum(u == "a" for u, _ in seen) > 1 else 200)
+
+    ss.SESSION_FILE = Path(tempfile.mkdtemp()) / "sessions.json"
+    ar.MimoClient, real_http = mc.MimoClient, mc.httpx.AsyncClient
+    mc.httpx.AsyncClient = HTTP
+    mc.QUOTA_OUT.clear() if hasattr(mc, "QUOTA_OUT") else None
+    ar.validate_api_key = lambda auth: True
+    vars(ar.config_manager).pop("get_next_account", None)
+    ar.config_manager.config.mimo_accounts = [MimoAccount(service_token="x", user_id=u, xiaomichatbot_ph="x", is_valid=True)
+                                              for u in ("a", "b")]
+    ar.config_manager.account_idx = 0
+    http = TestClient(_app())
+    tools = [{"name": "Bash", "description": "run", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}]
+    m1 = [{"role": "user", "content": "TAREA"}]
+    m2 = m1 + [{"role": "assistant", "content": "listo"}, {"role": "user", "content": "SIGUE"}]
+    post = lambda m: http.post("/v1/messages", headers={"x-claude-code-session-id": "cc-q"},
+                               json={"model": ULTRA, "stream": True, "max_tokens": 10, "system": "S", "tools": tools, "messages": m})
+    try:
+        assert post(m1).status_code == 200
+        r = post(m2)
+        assert r.status_code == 429 and r.headers.get("retry-after") == "1", (r.status_code, r.headers.get("retry-after"))
+        r = post(m2)  # el reintento de Claude Code
+        assert r.status_code == 200, r.text[:200]
+        assert seen[-1][0] == "b" and "TAREA" in seen[-1][1], seen[-1]
+        assert not mc.quota_out(ar.config_manager.config.mimo_accounts[0], "mimo-v2.6-flash"), "flash en la misma cuenta sigue"
+    finally:
+        mc.httpx.AsyncClient = real_http
+
+
 def _app():
     api = FastAPI()
     api.include_router(ar.router)
@@ -419,7 +480,8 @@ if __name__ == "__main__":
                test_reprompt_after_interrupt_continues_the_conversation,
                test_rewind_over_a_saved_turn_opens_a_new_conversation,
                test_mimo_rate_limit_is_a_429_not_a_dropped_stream,
-               test_ultra_queries_fit_its_50k_limit, test_last_chunk_with_restated_rules_stays_under_the_limit):
+               test_ultra_queries_fit_its_50k_limit, test_last_chunk_with_restated_rules_stays_under_the_limit,
+               test_daily_quota_moves_the_conversation_to_an_account_with_quota):
         CALLS.clear()
         try:
             fn()

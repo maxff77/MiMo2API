@@ -18,6 +18,20 @@ MAX_RETRIES = 3
 # (afinidad de cuenta) y Claude Code reintentó 110 veces en 9 h sin respuesta (sesión real).
 DEAD_ACCOUNT_STATUS = (401, 451, 461)
 RETRY_BASE_DELAY = 1.0
+# 429 {"code":4004,"msg":"今日 Token 额度已达上限，次日 0 点（UTC+8）恢复"} = cupo diario de tokens de ESA cuenta para ESE
+# modelo (6 dic: la …5550 sin cupo de ultra y con flash; las otras 6 con cupo de ultra). Sin esto la conversación seguía
+# en su cuenta dueña y Claude Code reintentaba 300 veces contra el mismo 429 hasta la medianoche china.
+QUOTA_OUT: dict = {}  # (user_id, model) → epoch en que vuelve el cupo (0:00 UTC+8); ponytail: en memoria, un reinicio lo olvida
+
+
+def quota_out(account, model: str) -> bool:
+    return QUOTA_OUT.get((account.user_id, model), 0) > time.time()
+
+
+def _note_quota(account, model: str, e) -> None:
+    if e.status_code == 429 and "额度已达上限" in (e.response_body or ""):
+        day = 86400
+        QUOTA_OUT[(account.user_id, model)] = ((time.time() + 8 * 3600) // day + 1) * day - 8 * 3600
 RETRY_MAX_DELAY = 10.0
 
 
@@ -270,7 +284,8 @@ class MimoClient:
                 last_error = e
                 if e.status_code in DEAD_ACCOUNT_STATUS:
                     self.account.is_valid = False  # get_next_account / get_account_for la saltan
-                if e.status_code in (403, 404, *DEAD_ACCOUNT_STATUS):
+                _note_quota(self.account, model, e)
+                if e.status_code in (403, 404, *DEAD_ACCOUNT_STATUS) or quota_out(self.account, model):
                     raise
                 if attempt < MAX_RETRIES - 1:
                     delay = min(RETRY_BASE_DELAY * (2 ** attempt), RETRY_MAX_DELAY)
@@ -438,6 +453,8 @@ class MimoClient:
                 yield item
         except BaseException as e:  # GeneratorExit = el llamador dejó de leer (p. ej. en la 1ª toolCall)
             err = repr(e)[:1000]
+            if isinstance(e, MimoApiError):
+                _note_quota(self.account, model, e)
             raise
         finally:
             _dbg("up", kind="stream", conv=conversation_id, acct=self.account.user_id, model=model,
