@@ -1,0 +1,54 @@
+---
+title: "Xiaomi signup: overseas email flow, human solves the captcha, probe spec in issue #5"
+author: Pedro
+date: 2026-12-06
+branch: fix/conversation-continuity
+cost: { minutes: 61, tokens: 281192 }
+id: l-58003e32
+scope: repo
+status: active
+src: agent
+touches:
+  - app/routes.py
+  - app/config.py
+  - scripts/import_signup.py
+  - tests/test_import_signup.py
+  - tools/xiaomi-signup/package.json
+  - tools/xiaomi-signup/signup-xiaomi.mjs
+  - tools/xiaomi-signup/test/signup-xiaomi.test.mjs
+  - app/auth.py
+  - requirements.txt
+---
+
+## Decided
+- MiMo AI Studio has no account system of its own: login/signup are Xiaomi Account SSO (account.xiaomi.com / global.account.xiaomi.com, service sid=xiaomichatbot). Registration is region-routed; the email path (email + password + repassword + agreements checkbox, no phone field) exists for non-mainland regions — this machine's IP routed to region=MX. The captcha is Xiaomi's own image-code challenge, risk-triggered; no Geetest/reCAPTCHA/Turnstile.
+- The pool credential is three cookies: serviceToken, userId, xiaomichatbot_ph. serviceToken expires in roughly 24 hours, so accounts need periodic re-login.
+- The signup probe (issue #5) is: Node + Apostate browser tool (same stack as Qwen2API's signup), headful, human solves the captcha; phase 1 = email/password login of an existing account, phase 2 = email signup with addresses on 2-3 reserved domains; Python importer posts the cookies to the panel's existing /api/account/import-cookie, which validates with a real "hi".
+- Import must go through the running server, never a direct config.json write: the server saves its in-memory config and would overwrite the file.
+- Email codes come from the existing Cloudflare worker read API: GET {EMAIL_WORKER_URL}?to=<addr>&limit=10 with Bearer EMAIL_TOKEN (default https://email-inbound.lohari.workers.dev/emails).
+- The signup probe is two CLIs: a Node/Apostate browser tool that captures the three aistudio cookies into a per-account state file, and a Python importer that POSTs them to the admin panel's existing import endpoint. Success is the endpoint's real "hi" call.
+- Import never writes config.json: the running server holds config in memory and its next save would overwrite the file. The panel endpoint keeps the server as the single writer.
+- The importer decrypts admin_password read-only (a copy of SecretBox) because importing the app's config module runs a module-level ConfigManager, which can create or rewrite config.json in the CWD.
+- A completed signup is saved even if it crossed --hard-cap; the cap only stops retries after a failed attempt.
+- Browser success is the aistudio cookie set, never a specific button or URL: Xiaomi's login/register markup is a React app we cannot verify statically, so selectors are best-effort and the human fills the gaps.
+
+## Tried and ruled out
+- Pure-HTTP signup first: the signup is a JS SPA with Xiaomi risk scripts and no public endpoint, so the browser is the probe's first rung.
+- Solving the captcha automatically: policy line, and likely a ToS violation.
+- Forcing a registration region: Xiaomi already routes by IP; forcing is a gratuitous risk signal.
+- Proving the account through /v1/chat/completions: round-robin can pick another account, so it does not prove the new one; the import endpoint's own "hi" call does.
+- Calling the app's ConfigManager from the importer to read the password: importing the module has filesystem side effects (creates config.json and .secret_key, rewrites legacy plaintext, overwrites an unparseable config with defaults). The read-only decrypt avoids all of it.
+- Proving the new account through /v1/chat/completions: round-robin can pick another account, so it proves nothing about the new one.
+- HTTP-only signup: the signup is a JS SPA with Xiaomi risk scripts and no public endpoint; the browser is the first rung.
+
+## Watch out
+- In this clone, gh resolves the repo to the upstream remote (Fly143/MiMo2API) and 404s; pass -R maxff77/MiMo2API explicitly.
+- Qwen2API's signup script is browser-driven and prints email:password; import there is manual. Do not assume HTTP signup endpoints exist.
+
+In the code: app/routes.py:_validate_and_save and _probe_account (the import seam); app/config.py (Fernet-encrypted accounts, idempotent by user_id); the mail worker lives outside this repo (cc/workers/email-inbound).
+- Apostate is imported dynamically, so the Node tests run without node_modules; the real run needs `npm install` in the tool directory first.
+- The mail worker's read endpoint returns 401 for a bad token; swallowing it looks like an empty inbox. Treat 401/403/404 and a non-array payload as config errors.
+- OTP freshness must be anchored at form submission, not at when the OTP page renders: a human captcha can delay the step by minutes while the mail is already older than the window.
+- In this clone gh resolves to the upstream remote; pass -R maxff77/MiMo2API.
+
+In the code: tools/xiaomi-signup/signup-xiaomi.mjs (mailbox, run, Apostate adapter); scripts/import_signup.py (decrypt_admin_password, post_import); app/routes.py:_validate_and_save does the "hi" probe; state in ~/.mimo2api-auth/signup/ (0600); env EMAIL_WORKER_URL / EMAIL_TOKEN / MIMO_ADMIN_PASSWORD.
