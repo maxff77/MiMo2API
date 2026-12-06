@@ -145,6 +145,20 @@ def test_import_posts_the_three_cookies_with_basic_auth():
     assert "42" in out
 
 
+def test_import_strips_cookie_quotes_from_the_state():
+    # Browser jars and DevTools show these values wrapped in quotes; the panel
+    # needs them bare or MiMo answers 401.
+    quoted = {**STATE, "service_token": f'"{STATE["service_token"]}"', "xiaomichatbot_ph": f'"{STATE["xiaomichatbot_ph"]}"'}
+    with tempfile.TemporaryDirectory() as directory:
+        write_state(directory, quoted)
+        with StubPanel() as panel:
+            code, _, _ = run_main(["alice@d.test", "--state-dir", directory, "--panel-url", panel.url])
+            assert code == 0
+            sent = json.loads(panel.requests[0]["body"])
+    assert sent["serviceToken"] == STATE["service_token"]
+    assert sent["xiaomichatbot_ph"] == STATE["xiaomichatbot_ph"]
+
+
 def test_a_panel_rejection_exits_5():
     with tempfile.TemporaryDirectory() as directory:
         write_state(directory)

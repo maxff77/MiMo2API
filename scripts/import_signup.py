@@ -55,11 +55,17 @@ def load_state(target: str, state_dir: str) -> dict:
     return state
 
 
+def unquote(value) -> str:
+    """Browser jars and DevTools keep these cookies as "..."; MiMo needs them bare."""
+    value = str(value or "").strip()
+    return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
+
+
 def payload_of(state: dict) -> dict:
     return {
-        "serviceToken": state["service_token"],
-        "userId": state["user_id"],
-        "xiaomichatbot_ph": state["xiaomichatbot_ph"],
+        "serviceToken": unquote(state["service_token"]),
+        "userId": unquote(state["user_id"]),
+        "xiaomichatbot_ph": unquote(state["xiaomichatbot_ph"]),
     }
 
 

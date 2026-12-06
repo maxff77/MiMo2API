@@ -181,9 +181,11 @@ const CAPTCHA_HINTS = [
   'verify that you are a real person', 'complete the puzzle', 'captcha',
   'verificación de acceso', 'arrastra', 'completa la operación', 'captcha',
 ]
+// Specific phrases only: the login field itself is labelled
+// "Correo/Teléfono/Cuenta Mi" / "邮箱/手机号码/小米ID".
 const EXTRA_VERIFICATION_HINTS = [
-  'sms', 'phone number', 'phone verification', 'teléfono', 'número de teléfono',
-  '手机', '短信',
+  'sms', 'phone number', 'phone verification', 'número de teléfono',
+  'verificar teléfono', 'verifica tu teléfono', '短信', '验证手机',
 ]
 
 export function hasCaptchaHint(text) {
@@ -222,8 +224,13 @@ export function classifyBody(text) {
 }
 
 export function pickCookies(cookies) {
-  const byName = new Map((cookies || []).map((cookie) => [cookie.name, cookie.value]))
-  const service_token = byName.get('serviceToken')
+  // The jar keeps RFC 6265 quoted values ("..."); MiMo needs them bare, or the
+  // ph stops matching and react/chat answers 401.
+  const unquote = (value) => String(value ?? '').replace(/^"(.*)"$/, '$1')
+  const byName = new Map((cookies || []).map((cookie) => [cookie.name, unquote(cookie.value)]))
+  // Xiaomi's SSO sets the service cookie as `<sid>_serviceToken`
+  // (xiaomichatbot_serviceToken); older sessions have it as serviceToken.
+  const service_token = byName.get('serviceToken') || byName.get('xiaomichatbot_serviceToken')
   const user_id = byName.get('userId')
   const xiaomichatbot_ph = byName.get('xiaomichatbot_ph')
   if (!service_token || !user_id || !xiaomichatbot_ph) return null
@@ -292,9 +299,9 @@ function rowTime(row) {
   return 0
 }
 
-function isRecent(row, since) {
+function isRecent(row, since, skewMs = CLOCK_SKEW_MS) {
   const stamp = rowTime(row)
-  return !stamp || stamp >= since - CLOCK_SKEW_MS
+  return !stamp || stamp >= since - skewMs
 }
 
 class MailboxAuthError extends Error {
@@ -315,7 +322,13 @@ export function createMailbox({
     url.searchParams.set('to', email)
     url.searchParams.set('limit', '10')
     const response = await fetchImpl(url, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        // Cloudflare in front of the worker rejects non-browser clients (403).
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+          + 'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+        Accept: 'application/json',
+      },
       signal: AbortSignal.timeout(10000),
     })
     if ([401, 403, 404].includes(response.status)) {
@@ -327,7 +340,7 @@ export function createMailbox({
     return rows
   }
 
-  const waitForCode = async (email, since, timeoutMs) => {
+  const waitForCode = async (email, since, timeoutMs, { skewMs } = {}) => {
     const deadline = clock.now() + timeoutMs
     while (clock.now() <= deadline) {
       let rows = []
@@ -338,7 +351,7 @@ export function createMailbox({
         rows = []
       }
       for (const row of rows) {
-        if (!isRecent(row, since)) continue
+        if (!isRecent(row, since, skewMs)) continue
         const code = extractCode(row.html) || extractCode(row.text)
         if (code) return code
       }
@@ -358,9 +371,13 @@ export function createMailbox({
 // completed by hand, and the success signal is always the aistudio cookie set,
 // never a specific button or URL.
 
-const LOGIN_URL = 'https://account.xiaomi.com/pass/serviceLogin?sid=xiaomichatbot'
 const REGISTER_URL = 'https://account.xiaomi.com/pass/register?sid=xiaomichatbot'
 const AISTUDIO_URL = 'https://aistudio.xiaomimimo.com/'
+// The service's own loginUrl carries a signed callback (/sts?sign=...); a bare
+// serviceLogin callback is unsigned and /sts answers 401.
+const AISTUDIO_INFO = 'https://aistudio.xiaomimimo.com/open-apis/user/info'
+// Authentication probe: 200 only once the session (and first-login consent) is valid.
+const AISTUDIO_USER = 'https://aistudio.xiaomimimo.com/open-apis/user/mi/get'
 const EMAIL_SELECTORS = [
   'input[type=email]',
   'input[name=email]',
@@ -378,27 +395,47 @@ const VERIFY = /^(verify|verificar|confirm|confirmar|continue|continuar|next|sig
 
 export function createApostateBrowser({
   profileRoot = join(homedir(), '.mimo2api-auth', 'profiles'),
+  // Root for one persistent login profile per account: it keeps Xiaomi's device
+  // trust, so the identity email is not re-triggered on every run. Per account,
+  // because a reused session would hand one account's cookies to another.
+  loginProfile = null,
   stderr = () => {},
 } = {}) {
-  const open = async (tag) => {
+  const open = async (tag, account = null) => {
     const { launchPersistentContext } = await import('@heretic-tech/apostate')
-    const dir = join(profileRoot, `xiaomi-${tag}-${randomBytes(6).toString('hex')}`)
-    await rm(dir, { recursive: true, force: true }).catch(() => {})
-    await mkdir(dir, { recursive: true, mode: 0o700 })
+    const persistent = Boolean(loginProfile && tag === 'login' && account)
+    const dir = persistent
+      ? join(loginProfile, account.toLowerCase())
+      : join(profileRoot, `xiaomi-${tag}-${randomBytes(6).toString('hex')}`)
+    if (persistent) {
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+    } else {
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+    }
+    // A persistent profile must keep its fingerprint too: a new seed is a new
+    // device to Xiaomi, which re-triggers the identity email on every login.
+    let fingerprint = randomInt(10000, 100000)
+    if (persistent) {
+      const seedFile = join(dir, '.apostate-seed')
+      const saved = existsSync(seedFile) ? Number(readFileSync(seedFile, 'utf8').trim()) : NaN
+      if (Number.isInteger(saved)) fingerprint = saved
+      else writeFileSync(seedFile, `${fingerprint}\n`, { mode: 0o600 })
+    }
     const context = await launchPersistentContext(dir, {
-      fingerprint: randomInt(10000, 100000),
+      fingerprint,
       fingerprintPlatform: 'macos',
       headless: false,
       timeout: 60000,
       args: ['--fingerprint-noise'],
     })
     const page = context.pages()[0] || await context.newPage()
-    return { context, page, dir, tag, warned: new Set() }
+    return { context, page, dir, tag, warned: new Set(), persistent }
   }
 
   const finish = async (session) => {
     await session.context.close().catch(() => {})
-    await rm(session.dir, { recursive: true, force: true }).catch(() => {})
+    if (!session.persistent) await rm(session.dir, { recursive: true, force: true }).catch(() => {})
   }
 
   const bodyText = (page) => page.locator('body').innerText().catch(() => '')
@@ -457,8 +494,11 @@ export function createApostateBrowser({
   }
 
   const collectCookies = async (context) => {
-    const cookies = await context.cookies(AISTUDIO_URL).catch(() => [])
-    return pickCookies(cookies)
+    // All cookies of the aistudio domain, path-scoped ones included: the API
+    // credential can live on a sub-path that context.cookies(url) misses.
+    const all = await context.cookies().catch(() => [])
+    const mine = all.filter((cookie) => String(cookie.domain || '').endsWith('xiaomimimo.com'))
+    return pickCookies(mine)
   }
 
   const otpInputs = async (page) => {
@@ -478,7 +518,7 @@ export function createApostateBrowser({
     return null
   }
 
-  const fillOtp = async (page, inputs, code) => {
+  const fillOtp = async (page, inputs, code, { pressEnter = true } = {}) => {
     const visible = []
     const count = await inputs.count().catch(() => 0)
     for (let i = 0; i < count; i++) {
@@ -491,7 +531,7 @@ export function createApostateBrowser({
       await visible[0].fill(code).catch(() => {})
     }
     await page.waitForTimeout(300)
-    await page.keyboard.press('Enter').catch(() => {})
+    if (pressEnter) await page.keyboard.press('Enter').catch(() => {})
   }
 
   const waitForOtpStep = async (session, captchaTimeoutMs, retrySubmit) => {
@@ -526,22 +566,118 @@ export function createApostateBrowser({
     return { ok: false, kind: hasCaptchaHint(body) ? 'captcha_timeout' : 'page' }
   }
 
-  const waitForSession = async (session, captchaTimeoutMs, retrySubmit) => {
-    const cap = captchaTimeoutMs > 0 ? captchaTimeoutMs : Number.POSITIVE_INFINITY
+  // null = aistudio answered without a loginUrl, i.e. the profile already holds
+  // a valid session (user/info then answers 404 instead of 401 + loginUrl).
+  const loginUrlFor = async (page) => {
+    const response = await page.request.get(AISTUDIO_INFO).catch(() => null)
+    const body = response ? await response.json().catch(() => ({})) : {}
+    return body.loginUrl || null
+  }
+
+  // First-login agreement (age 18+ and terms), verified live: the SPA opens the
+  // modal only from its own "Sign in" button, and its inputs are appearance-none,
+  // so check() does not reach React; clicking the labels does. Confirming sends
+  // POST /open-apis/agreement/event. Returns true once the modal is gone or was
+  // never needed.
+  const acceptAgreement = async (session) => {
+    const page = session.page
+    const radio = page.locator('input[name="agreement-age-choice"][value="adult"]').first()
+    if (!(await radio.isVisible().catch(() => false))) {
+      const signIn = page.locator('button, a').filter({ hasText: /^(sign in|iniciar sesión)$/i }).first()
+      if (!(await signIn.isVisible().catch(() => false))) return true
+      await signIn.click().catch(() => {})
+      await page.waitForTimeout(4000)
+      if (!(await radio.isVisible().catch(() => false))) return true
+    }
+    await page.locator('label:has(input[name="agreement-age-choice"][value="adult"])').first().click().catch(() => {})
+    // position: the label also holds the agreement links; click its left edge
+    await page.locator('label[for="agreement-consent-checkbox"]').first().click({ position: { x: 2, y: 8 } }).catch(() => {})
+    const confirm = page.locator('[data-track-id="agreement_confirm_btn"]').first()
+    for (let i = 0; i < 10 && (await confirm.isDisabled().catch(() => true)); i++) await page.waitForTimeout(300)
+    await confirm.click({ timeout: 8000 }).catch(() => {})
+    await page.waitForTimeout(3000)
+    const accepted = !(await radio.isVisible().catch(() => false))
+    stderr(accepted ? 'acuerdo de usuario aceptado (mayor de 18)' : 'no pude aceptar el acuerdo; aceptalo a mano en la ventana')
+    return accepted
+  }
+
+  const handleIdentityGate = async (session, getCode) => {
+    const page = session.page
+    stderr('Xiaomi pide verificar la identidad por email; enviando código')
+    const sent = (await clickButton(page, /obtener código|get code|send code/i))
+      || (await clickButton(page, /^enviar$|^send$/i))
+    if (!sent) stderr('no encontré el botón para enviar el código de identidad')
+    if (!getCode) {
+      stderr('sin EMAIL_TOKEN: ingresá el código de identidad a mano en la ventana')
+      return false
+    }
+    // Only mail sent after the click counts: a previous run's code otherwise
+    // wins the race and the gate silently rejects it.
+    const code = await getCode(Date.now() - 1000, { skewMs: 2000 })
+    if (!code) {
+      stderr('no llegó el código de identidad; completalo a mano en la ventana')
+      return false
+    }
+    const ticket = page.locator('input[name=ticket]').first()
+    if (await ticket.isVisible().catch(() => false)) {
+      await ticket.fill(String(code))
+    } else {
+      const inputs = await otpInputs(page)
+      if (inputs) await fillOtp(page, inputs, String(code), { pressEnter: false })
+    }
+    await clickButton(page, /^(enviar|send|verificar|verify)$/i)
+    await page.waitForTimeout(4000)
+    return !page.url().includes('identity/verifyEmail')
+  }
+
+  const sessionLooksValid = async (session) => {
+    const response = await session.page.request.get(AISTUDIO_USER).catch(() => null)
+    return Boolean(response && response.status() === 200)
+  }
+
+  const waitForSession = async (session, captchaTimeoutMs, { getCode, retrySubmit } = {}) => {
+    const cap = captchaTimeoutMs > 0 ? captchaTimeoutMs : 600000
     const start = Date.now()
     const deadline = start + cap
     let nudged = false
     let retried = false
+    let identityDone = false
+    let identityAttempts = 0
+    let agreementDone = false
     while (Date.now() <= deadline) {
+      if (!identityDone && session.page.url().includes('identity/verifyEmail')) {
+        identityAttempts += 1
+        const progressed = await handleIdentityGate(session, getCode)
+        identityDone = progressed || identityAttempts >= 2
+        if (!identityDone) stderr('reintentando la verificación de identidad')
+        continue
+      }
       const cookies = await collectCookies(session.context)
-      if (cookies) return { ok: true, cookies }
+      if (cookies) {
+        // SSO cookies exist; open the SPA itself (the /sts redirect lands on a
+        // JSON endpoint of the same host) so the first-login agreement can show.
+        const here = new URL(session.page.url())
+        if (here.hostname !== 'aistudio.xiaomimimo.com' || here.pathname.startsWith('/open-apis')) {
+          await goto(session.page, AISTUDIO_URL).catch(() => {})
+        }
+        if (!agreementDone) agreementDone = await acceptAgreement(session)
+        if (await sessionLooksValid(session)) {
+          // Accepting the agreement can set or rotate the session cookie:
+          // re-read it instead of returning the pre-consent snapshot.
+          const fresh = await collectCookies(session.context)
+          if (fresh) return { ok: true, cookies: fresh }
+        }
+        await session.page.waitForTimeout(2000)
+        continue
+      }
       const body = await bodyText(session.page)
       let warned = false
       if (hasCaptchaHint(body)) {
         warnOnce(session, 'captcha', 'captcha de Xiaomi en pantalla; resolvelo en la ventana visible')
         warned = true
       }
-      if (hasExtraVerificationHint(body)) {
+      // the email identity page is handled above; its copy is not a phone step
+      if (hasExtraVerificationHint(body) && !session.page.url().includes('identity/verifyEmail')) {
         warnOnce(session, 'extra', 'Xiaomi pide verificación extra (teléfono/SMS); resolvela a mano o abortá')
         warned = true
       }
@@ -551,18 +687,12 @@ export function createApostateBrowser({
         retried = true
         await retrySubmit()
       }
-      // Read the aistudio cookie in a separate tab so the human's login/captcha
-      // tab is never navigated away from under their hands.
-      if (!nudged && !warned && Date.now() - start > 10000) {
+      if (!nudged && !warned && Date.now() - start > 10000
+        && !session.page.url().includes('identity/verifyEmail')) {
         nudged = true
         if (!session.page.url().includes('aistudio.xiaomimimo.com')) {
-          stderr('abriendo aistudio en otra pestaña para leer la cookie de sesión')
-          const probe = await session.context.newPage().catch(() => null)
-          if (probe) {
-            await probe.goto(AISTUDIO_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {})
-            await probe.waitForTimeout(1500)
-            await probe.close().catch(() => {})
-          }
+          stderr('abriendo aistudio para completar la sesión')
+          await goto(session.page, AISTUDIO_URL).catch(() => {})
         }
       }
       await session.page.waitForTimeout(1500)
@@ -572,11 +702,21 @@ export function createApostateBrowser({
   }
 
   return {
-    async login(email, password, { captchaTimeoutMs = 0 } = {}) {
-      const session = await open('login')
+    async login(email, password, { captchaTimeoutMs = 0, getCode } = {}) {
+      const session = await open('login', email)
       try {
-        await goto(session.page, LOGIN_URL)
+        const target = await loginUrlFor(session.page)
+        if (!target) {
+          stderr('el perfil ya tiene una sesión de aistudio vigente; la reutilizo')
+          await goto(session.page, AISTUDIO_URL)
+          return await waitForSession(session, captchaTimeoutMs, { getCode })
+        }
+        await goto(session.page, target)
         await dismissCookieBanner(session.page)
+        // A persistent profile's passToken can finish the SSO with no form.
+        if (!(await session.page.locator(EMAIL_SELECTORS.join(', ')).first().isVisible().catch(() => false))) {
+          return await waitForSession(session, captchaTimeoutMs, { getCode })
+        }
         if (!(await fillFirst(session.page, EMAIL_SELECTORS, email))) {
           stderr('no encontré el campo de email del login; completalo a mano en la ventana')
         }
@@ -588,11 +728,10 @@ export function createApostateBrowser({
         await fillFirst(session.page, ['input[type=password]'], password)
         await checkBoxes(session.page)
         await clickButton(session.page, SUBMIT)
-        return await waitForSession(
-          session,
-          captchaTimeoutMs,
-          () => passwordInput.press('Enter').catch(() => {}),
-        )
+        return await waitForSession(session, captchaTimeoutMs, {
+          getCode,
+          retrySubmit: () => passwordInput.press('Enter').catch(() => {}),
+        })
       } catch {
         return { ok: false, kind: 'page' }
       } finally {
@@ -603,8 +742,13 @@ export function createApostateBrowser({
     async signup(email, password, getCode, { captchaTimeoutMs = 0 } = {}) {
       const session = await open('signup')
       try {
-        await goto(session.page, REGISTER_URL)
+        await goto(session.page, (await loginUrlFor(session.page)) || REGISTER_URL)
         await dismissCookieBanner(session.page)
+        // The register link keeps the signed callback from the login page.
+        if (!(await clickButton(session.page, /^(registrarse|sign up|register|crear cuenta)$/i))) {
+          await goto(session.page, REGISTER_URL)
+        }
+        await session.page.waitForTimeout(1500)
         await clickButton(session.page, /use an email|email address|correo electrónico|usar un correo/i)
         await session.page.waitForTimeout(1200)
         if (!(await fillFirst(session.page, EMAIL_SELECTORS, email))) {
@@ -630,7 +774,7 @@ export function createApostateBrowser({
         if (!code) return { ok: false, kind: 'code_timeout' }
         await fillOtp(session.page, otp.inputs, String(code))
         await clickButton(session.page, VERIFY)
-        return await waitForSession(session, captchaTimeoutMs)
+        return await waitForSession(session, captchaTimeoutMs, { getCode })
       } catch (error) {
         return { ok: false, kind: error?.name === 'MailboxAuthError' ? 'config' : 'page' }
       } finally {
@@ -724,11 +868,12 @@ export async function run(options, deps) {
     const overCap = () => clock.now() - attemptStart > options.hardCapSeconds * 1000
     stderr(`attempt ${attempt}/${options.attempts}: ${email}`)
 
-    const getCode = async () => {
+    const getCode = async (since, waitOptions) => {
       try {
         // Anchor the lookback at the attempt start: the mail is sent on form
         // submission, which can precede the OTP step by minutes (human captcha).
-        return await mailbox.waitForCode(email, attemptStart, options.codeTimeoutSeconds * 1000)
+        // The identity gate passes its own fresh anchor.
+        return await mailbox.waitForCode(email, since ?? attemptStart, options.codeTimeoutSeconds * 1000, waitOptions)
       } catch (error) {
         if (error?.name === 'MailboxAuthError') throw error
         return null
@@ -770,7 +915,7 @@ export async function run(options, deps) {
 }
 
 async function runLogin(options, deps, captchaTimeoutMs) {
-  const { browser, state, stdout, stderr, prompt } = deps
+  const { browser, state, stdout, stderr, prompt, mailbox, clock } = deps
   if (!prompt) {
     stderr('login mode needs an interactive prompt for the account password')
     return EXIT.config
@@ -782,8 +927,17 @@ async function runLogin(options, deps, captchaTimeoutMs) {
     stderr('email and password are required')
     return EXIT.config
   }
+  const getCode = mailbox && mailbox.hasToken
+    ? async (since, waitOptions) => {
+        try {
+          return await mailbox.waitForCode(email, since ?? clock.now() - 1000, 120000, waitOptions)
+        } catch {
+          return null
+        }
+      }
+    : undefined
 
-  const result = await safe(() => browser.login(email, password, { captchaTimeoutMs }))
+  const result = await safe(() => browser.login(email, password, { captchaTimeoutMs, getCode }))
   if (!result.ok) {
     stderr(`login failed: ${result.kind || 'page'}`)
     return exitFor(result.kind || 'page')
@@ -815,7 +969,7 @@ Options:
   --domain DOMAIN           force one domain
   --domains-file FILE       domain list (default: the Qwen2API list)
   --code-timeout SECONDS    verification code wait (default 180)
-  --captcha-timeout SEC     cap for a captcha/extra step (0 = wait indefinitely; Ctrl+C to abort)
+  --captcha-timeout SEC     cap for a captcha/extra step (0 = up to the 600 s hard cap)
   --hard-cap SECONDS        per-attempt hard cap (default 600)
   --help                    show this help
 
@@ -946,7 +1100,10 @@ export async function main(argv = process.argv.slice(2)) {
     fetchImpl: globalThis.fetch,
     clock,
   })
-  const browser = createApostateBrowser({ stderr })
+  const browser = createApostateBrowser({
+    stderr,
+    loginProfile: join(homedir(), '.mimo2api-auth', 'profiles', 'login'),
+  })
   const prompt = process.stdin.isTTY ? makePrompt() : undefined
 
   try {

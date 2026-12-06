@@ -3,7 +3,7 @@ title: "Xiaomi signup: overseas email flow, human solves the captcha, probe spec
 author: Pedro
 date: 2026-12-06
 branch: fix/conversation-continuity
-cost: { minutes: 67, tokens: 337003 }
+cost: { minutes: 123, tokens: 1009531 }
 id: l-58003e32
 scope: repo
 status: active
@@ -42,6 +42,10 @@ touches:
 - The help text must stay a plain template literal: backticks inside it terminate the template and break the module (this happened and shipped in a commit).
 
 In the code: tools/xiaomi-signup/signup-xiaomi.mjs (loadLocalEnv, USAGE); .env is 0600 and gitignored.
+- Root cause of "account created but import says 401": the browser jar stores serviceToken and xiaomichatbot_ph as RFC 6265 quoted values ("..."). Sent quoted, the ph no longer matches and react/chat and conversation/save answer 401, while endpoints that ignore ph (mimo-claw/status, user/mi/get) answer 200 — which hid it. Fix: strip the quotes at capture (pickCookies) and again at import (payload_of), since DevTools also shows them quoted. The panel's cURL importer already stripped them, which is why the old accounts worked.
+- The /sts 401 page in the first run is a separate cause: the SSO must start from aistudio's own loginUrl (GET /open-apis/user/info → 401 + loginUrl with a signed /sts?sign=... callback). A bare serviceLogin callback is unsigned.
+- New accounts also hit an identity email gate (account.xiaomi.com/fe/service/identity/verifyEmail, input name=ticket, code by mail) and a first-login agreement modal (18+ and terms). The modal only opens from the SPA's own "Sign in" button; its inputs are appearance-none, so click the labels, not check(). Confirming sends POST /open-apis/agreement/event.
+- Login uses one persistent profile per account with a fixed fingerprint seed (.apostate-seed): a new seed is a new device and re-triggers the identity email; a shared profile would hand one account's session to another.
 
 ## Tried and ruled out
 - Pure-HTTP signup first: the signup is a JS SPA with Xiaomi risk scripts and no public endpoint, so the browser is the probe's first rung.
@@ -51,6 +55,9 @@ In the code: tools/xiaomi-signup/signup-xiaomi.mjs (loadLocalEnv, USAGE); .env i
 - Calling the app's ConfigManager from the importer to read the password: importing the module has filesystem side effects (creates config.json and .secret_key, rewrites legacy plaintext, overwrites an unparseable config with defaults). The read-only decrypt avoids all of it.
 - Proving the new account through /v1/chat/completions: round-robin can pick another account, so it proves nothing about the new one.
 - HTTP-only signup: the signup is a JS SPA with Xiaomi risk scripts and no public endpoint; the browser is the first rung.
+- Cookie name: the API accepts the token as serviceToken and as xiaomichatbot_serviceToken (verified with a working account).
+- Missing conversation/save, body keys, x-timezone, model (v2.5-pro vs v2.6-pro): all fine once the values are unquoted — bisected one variable at a time from the UI's exact request.
+- "New email accounts are not entitled to chat": the SPA chats with the same session, so the account is fine.
 
 ## Watch out
 - In this clone, gh resolves the repo to the upstream remote (Fly143/MiMo2API) and 404s; pass -R maxff77/MiMo2API explicitly.
@@ -71,3 +78,8 @@ In the code: tools/xiaomi-signup/signup-xiaomi.mjs (clickButton prefers button >
 - `.env` must stay in .gitignore — it now is.
 
 In the code: tools/xiaomi-signup/.env (local, 0600, ignored); tools/xiaomi-signup/signup-xiaomi.mjs reads process.env only.
+- user/info answers 404 (no loginUrl) when the session is already valid; treat that as "reuse the session", not as "fall back to serviceLogin".
+- Xiaomi stops sending identity codes after ~10 requests in a short time; repeated fresh-profile logins hit that.
+- The login form label "Correo/Teléfono/Cuenta Mi" (and 邮箱/手机号码/小米ID) must not count as a phone/SMS step.
+
+In the code: tools/xiaomi-signup/signup-xiaomi.mjs (pickCookies, loginUrlFor, acceptAgreement, handleIdentityGate, open per-account profile); scripts/import_signup.py (unquote/payload_of); app/routes.py import-curl regex already strips quotes.

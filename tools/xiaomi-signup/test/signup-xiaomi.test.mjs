@@ -106,8 +106,16 @@ test('captcha hints do not fire on the one-time-code step', () => {
 
 test('extra verification hints flag a phone/SMS step', () => {
   assert.equal(hasExtraVerificationHint('Enter your phone number to receive an SMS'), true)
-  assert.equal(hasExtraVerificationHint('手机号'), true)
+  assert.equal(hasExtraVerificationHint('请输入短信验证码'), true)
   assert.equal(hasExtraVerificationHint('Verify your email'), false)
+})
+
+test('the login form label is not an extra verification step', () => {
+  // Verified live: the account field is labelled "Correo/Teléfono/Cuenta Mi";
+  // a false hint here also disabled the submit retry.
+  assert.equal(hasExtraVerificationHint('Iniciar sesión Correo/Teléfono/Cuenta Mi Contraseña'), false)
+  assert.equal(hasExtraVerificationHint('Sign in Email/Phone/Xiaomi Account Password'), false)
+  assert.equal(hasExtraVerificationHint('登录 邮箱/手机号码/小米ID 密码'), false)
 })
 
 test('file state tracks used addresses, blocked domains, and per-account JSON', () => {
@@ -442,6 +450,26 @@ test('pickCookies extracts the three pool cookies and rejects incomplete sets', 
   assert.equal(pickCookies([]), null)
 })
 
+test('pickCookies strips the RFC 6265 quotes the browser jar keeps', () => {
+  // Verified live: the jar holds serviceToken and xiaomichatbot_ph as "..."; sent
+  // quoted, the ph no longer matches and react/chat answers 401.
+  const cookies = [
+    { name: 'xiaomichatbot_serviceToken', value: '"st+/="' },
+    { name: 'userId', value: '42' },
+    { name: 'xiaomichatbot_ph', value: '"ph=="' },
+  ]
+  assert.deepEqual(pickCookies(cookies), { service_token: 'st+/=', user_id: '42', xiaomichatbot_ph: 'ph==' })
+})
+
+test('pickCookies accepts the SSO-prefixed service token cookie', () => {
+  const cookies = [
+    { name: 'xiaomichatbot_serviceToken', value: 'st' },
+    { name: 'userId', value: '42' },
+    { name: 'xiaomichatbot_ph', value: 'ph' },
+  ]
+  assert.deepEqual(pickCookies(cookies), { service_token: 'st', user_id: '42', xiaomichatbot_ph: 'ph' })
+})
+
 // ─── Review-fix coverage ────────────────────────────────────────────────────
 
 test('extractCode ignores numbers next to words that merely contain "pin"', () => {
@@ -462,6 +490,22 @@ test('--domain does not require the domains file', async () => {
 
   assert.equal(code, EXIT.ok)
   assert.match(h.out[0], /@x\.test$/)
+})
+
+test('waitForCode can exclude mail older than the anchor', async () => {
+  const row = (clock) => ({
+    timestamp: Math.floor((clock.now() - 120000) / 1000),
+    html: 'code 111111',
+  })
+  const fetchImpl = (oldRow) => async () => ({ ok: true, status: 200, json: async () => [oldRow] })
+
+  const clock1 = makeClock()
+  const strict = createMailbox({ workerUrl: WORKER, token: 't', clock: clock1, fetchImpl: fetchImpl(row(clock1)) })
+  assert.equal(await strict.waitForCode('a@d.test', clock1.now(), 1000, { skewMs: 0 }), null)
+
+  const clock2 = makeClock()
+  const loose = createMailbox({ workerUrl: WORKER, token: 't', clock: clock2, fetchImpl: fetchImpl(row(clock2)) })
+  assert.equal(await loose.waitForCode('a@d.test', clock2.now(), 1000), '111111')
 })
 
 test('an email worker 401 is a config error, not a code timeout', async () => {
