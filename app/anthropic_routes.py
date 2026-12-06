@@ -435,6 +435,17 @@ async def _anthropic_stream_think_wrapper(
 
 # ─── /v1/messages ────────────────────────────────────────────
 
+def _upstream_error(e: "MimoApiError") -> JSONResponse:
+    """Error de MiMo antes de mandar nada al cliente, en formato Anthropic: 429 + retry-after si MiMo limita."""
+    limited = e.status_code == 429
+    return JSONResponse(
+        status_code=429 if limited else 502,
+        content={"type": "error", **_anthropic_error_response(f"MiMo API: {e.response_body[:200]}",
+                                                              "rate_limit_error" if limited else "api_error")},
+        headers={"retry-after": "60"} if limited else None,
+    )
+
+
 @router.post("/v1/messages")
 async def anthropic_messages(
     request: Request,
@@ -545,18 +556,20 @@ async def anthropic_messages(
     query = plan.query
     # Los chunks previos al último (warmups) se leen hasta el final → MiMo los guarda aunque el último se corte;
     # covered/base/marcas viven en Plan (continuity.after_warmup_mark).
-    warm_ok = True
+    warm_ok, upstream = True, None
     for warmup_query in plan.chunks[:-1]:
         try:
             await send_warmup(client, warmup_query, model, conv_id)
             print(f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}")
         except Exception as e:
-            warm_ok = False
+            warm_ok, upstream = False, e if isinstance(e, MimoApiError) else None
             print(f"[QueryGuard] Warmup chunk failed: {e}")
             break
     if plan.warmups:
         # warmup fallido o historial comprimido: no se sabe qué guardó MiMo → conversación descartada
         _set_saved_upto(account.user_id, conv_id, plan.after_warmup_mark(warm_ok))
+    if upstream:
+        return _upstream_error(upstream)  # MiMo no responde: no gastar la query final en lo mismo
 
     def _mark_saved():
         _set_saved_upto(account.user_id, conv_id, plan.saved_mark)  # n_hist + 1: + la respuesta del modelo
@@ -573,15 +586,32 @@ async def anthropic_messages(
     # 流式
     # ═══════════════════════════════════════════════════════════
     if stream:
-        async def _wrap():
-            async def _observe(gen):
-                async for it in gen:
-                    if it.get("type") == "turn_saved":
-                        _mark_saved()
-                    yield it
+        async def _observe(gen):
+            async for it in gen:
+                if it.get("type") == "turn_saved":
+                    _mark_saved()
+                yield it
 
-            mimo_gen = _observe(stream_chat(client, query, False, model, multi_medias=multi_medias, conversation_id=conv_id,
-                                            tool_names=tool_names))
+        mimo_gen = _observe(stream_chat(client, query, False, model, multi_medias=multi_medias, conversation_id=conv_id,
+                                        tool_names=tool_names))
+        # El primer evento antes del 200: un error de MiMo ("请求量超限" llega como evento) cortaba la conexión con el
+        # stream ya abierto y Claude Code reintentaba cada ~37 s sin decir por qué (sesión real, 30 min).
+        try:
+            first = [await mimo_gen.__anext__()]
+        except StopAsyncIteration:
+            first = []
+        except MimoApiError as e:
+            _dbg("resp", conv=conv_id, msg_id=msg_id, error=repr(e)[:1000], sse="")
+            return _upstream_error(e)
+
+        async def _primed():
+            for it in first:
+                yield it
+            async for it in mimo_gen:
+                yield it
+
+        async def _wrap():
+            mimo_gen = _primed()
             sent, err = [], None
             try:
                 async for event in _anthropic_stream_think_wrapper(

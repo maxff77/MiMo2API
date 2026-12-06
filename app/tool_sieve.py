@@ -166,26 +166,14 @@ class StreamSieve:
         return idx
 
     def _split_safe(self, text: str) -> Tuple[str, str]:
-        """分离安全文本和可能触发工具调用的尾部"""
-        # 不应该扣留的安全标签前缀（含闭合标签）
-        _SAFE_TAGS = ("<think", "<thinking", "<th", "<thi", "<thin", "<thinki",
-                      "</think", "</thinking", "</th", "</thi", "</thin", "</thinki")
-        
-        for i in range(len(text) - 1, max(len(text) - 20, -1), -1):
-            ch = text[i]
-            if ch not in ("T", "t", "<", "[", "O", "o", "F", "f", "C", "c", "|"):
-                continue
-            tail = text[i:]
-            tail_lower = tail.lower()
-            # 跳过 think/thinking 相关前缀
-            if any(t.startswith(tail_lower) for t in _SAFE_TAGS):
-                return text, ""
-            # 检查是否可能是工具调用标记前缀
-            for tag in self._TOOL_STARTS:
-                # 大小写不敏感：标记为大写常量，模型可能输出小写
-                tag_lower = tag.lower()
-                if tag_lower.startswith(tail_lower) or tail_lower == tag_lower[:len(tail_lower)]:
-                    return text[:i], tail
+        """分离安全文本和可能触发工具调用的尾部。最长的尾部优先：'<|MiMoML|tool' 也以 'tool'（TOOL_CALL: 的前缀）结尾，
+        从右往左找时只扣下 'tool'、把 '<|MiMoML|' 当正文放出 → 整个工具调用变成文本（ultra 实测，fastchat 在此处切块）。
+        '<' / '<t' 同时是 <think 的前缀也要扣：放出去下一块就认不出 <|MiMoML|tool_calls>。窗口 = 最长标记。"""
+        longest = max(map(len, self._TOOL_STARTS))
+        for i in range(max(len(text) - longest + 1, 0), len(text)):
+            tail_lower = text[i:].lower()  # 大小写不敏感：标记为大写常量，模型可能输出小写
+            if any(tag.lower().startswith(tail_lower) for tag in self._TOOL_STARTS):
+                return text[:i], text[i:]
         return text, ""
 
     def _try_finish_capture(self):

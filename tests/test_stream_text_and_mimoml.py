@@ -246,6 +246,17 @@ def test_native_call_to_unknown_tool_is_ignored():
     assert text == "Hola" and not uses, (text, uses)
 
 
+def test_tool_call_split_inside_its_opening_tag_is_still_a_tool_call():
+    """El ultra (fastchat) partió '<|MiMoML|tool' | '_calls>…': el sieve retenía solo 'tool' (prefijo de TOOL_CALL:)
+    y soltaba '<|MiMoML|' como texto → la llamada entera llegaba a Claude Code como texto (corrida real con el ultra)."""
+    for tag in ("tool_calls",):  # <|MiMoML|function_calls> no lo parsea extract_tool_call ni sin cortes (aparte)
+        call = (f'<|MiMoML|{tag}>\n  <|MiMoML|invoke name="Bash">\n    <|MiMoML|parameter name="command">'
+                f'<![CDATA[ls]]></|MiMoML|parameter>\n  </|MiMoML|invoke>\n</|MiMoML|{tag}>')
+        for cut in range(1, len(f"<|MiMoML|{tag}>")):
+            text, uses = _anthropic_stream([call[:cut], call[cut:]], CC_TOOLS)
+            assert [u["name"] for u in uses] == ["Bash"] and not text.strip(), (tag, cut, text[:40])
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

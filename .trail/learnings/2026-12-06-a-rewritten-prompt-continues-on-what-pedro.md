@@ -3,7 +3,7 @@ title: "A rewritten prompt continues on what MiMo saved, and MiMo's rate limit g
 author: Pedro
 date: 2026-12-06
 branch: fix/conversation-continuity
-cost: { minutes: 15, tokens: 289704 }
+cost: { minutes: 41, tokens: 622389 }
 id: l-f8301046
 scope: repo
 status: active
@@ -13,6 +13,12 @@ touches:
   - app/mimo_client.py
   - app/anthropic_routes.py
   - tests/test_anthropic_session_continuation.py
+  - tools/xiaomi-signup/signup-xiaomi.mjs
+  - tools/xiaomi-signup/test/signup-xiaomi.test.mjs
+  - app/utils.py
+  - app/continuity.py
+  - app/tool_sieve.py
+  - tests/test_stream_text_and_mimoml.py
 ---
 
 ## Decided
@@ -20,9 +26,21 @@ touches:
 - That saved-prefix match only counts while `saved_upto` is unchanged since it was taken. If MiMo saved the turn the client then discarded (rewind), continuing would show the model a turn that no longer exists, so that case opens a new conversation.
 - A match on the saved prefix is never treated as a fork, even though its tail has no assistant message. agent_summary forks still match the full fingerprint, which is longer, so they are still caught.
 - "抱歉，目前请求量超限" arrives as an SSE `error` event, after the proxy has already answered 200. The streaming route now reads MiMo's first event before opening the response and returns 429 `rate_limit_error` with `retry-after: 60`. Before, the connection dropped and Claude Code retried every ~37 s for 30 min without saying why.
+- Query size limit depends on the model: 102000 chars on react/chat (flash, pro), 50000 on the ultra model's fastchat gateway. Measured on Dec 6 2026: 50000 passes, 50001 gets the stream error "query is too long"; it counts characters, not tokens (49,900 CJK chars pass). With one 102K limit for all models, Claude Code on ultra failed every attempt: an 85,938-char first query, 502 eleven times.
+- The MIMOML_RULES block restated in front of the last chunk (890 chars) is reserved in the chunk budget. It used to be added after the chunk was filled, so a nearly full last chunk went over the limit and MiMo rejected it.
+- The streaming sieve holds back the longest tail that could still become a tool-call start tag. It used to scan right to left and stop at the first match: in "<|MiMoML|tool" that is "tool" (a prefix of TOOL_CALL:), so it released "<|MiMoML|" as text and the whole call reached Claude Code as text. The fastchat gateway splits exactly there ("<|MiMoML|tool" | "_calls>"), so every ultra tool call was lost.
+
 ## Tried and ruled out
 - Treating 请求量超限 as an account problem. On Dec 5 it hit mimo-v2.6-flash on all 3 accounts at once, including new conversations, while mimo-v2.5-pro answered on the same account. So the account is not dropped from the pool.
+- Reading the limit from MiMo's model catalog (open-apis/bot/config): it only says nToken 1M for every model.
+- Keeping the "<think" exception in the holdback: "<" and "<t" are prefixes of both <think and tool tags, and releasing "<" broke the tool tag on the next chunk. "<th" is no tool prefix, so think tags still pass right away.
+
 ## Watch out
 - Replaying a session from its transcript treats an interrupted request as answered unless the replay checks whether the next request replaced its last message. Without that check the replay hides this bug.
 - Slow turns in the Dec 5 session tracked the model's reasoning length (60K chars ≈ 7 min, 122K ≈ 12 min), not the proxy.
 In the code: `app/session_store.py` (`_anchor`, `_best_match` returns `by_anchor`), `app/mimo_client.py` (`_event_error`), `app/anthropic_routes.py` (`_upstream_error`, the first event is read before `StreamingResponse`, a warmup MimoApiError returns early). Tests: `tests/test_anthropic_session_continuation.py` (`test_reprompt_after_interrupt_continues_the_conversation`, `test_rewind_over_a_saved_turn_opens_a_new_conversation`, `test_mimo_rate_limit_is_a_429_not_a_dropped_stream`).
+- The fastchat gateway answers HTTP 429 "请求过于频繁" after about 20 quick requests; space live probes about 25 s apart.
+- "<|MiMoML|function_calls>" is never parsed by extract_tool_call, split or not (older and separate).
+- Claude Code 2.1.337 defaults (read from its binary): API_TIMEOUT_MS 600000 and a 300000 ms stream-idle cutoff. A turn the proxy holds over 10 min, or one where MiMo goes silent for 5 min, is retried from scratch.
+
+In the code: `max_query_chars` and `build_chunked_queries(model=, rules=)` in app/utils.py, `next_query` in app/continuity.py, `StreamSieve._split_safe` in app/tool_sieve.py. Tests: `test_ultra_queries_fit_its_50k_limit`, `test_last_chunk_with_restated_rules_stays_under_the_limit` (tests/test_anthropic_session_continuation.py), `test_tool_call_split_inside_its_opening_tag_is_still_a_tool_call` (tests/test_stream_text_and_mimoml.py).

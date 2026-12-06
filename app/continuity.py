@@ -8,7 +8,6 @@ El módulo no hace HTTP ni streaming: la compresión (que sí llama a la API) en
 callback `compress` que la ruta provee — el módulo decide cuándo, la ruta decide cómo.
 """
 
-import os
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -20,7 +19,7 @@ from .session_store import (
     get_saved_upto,
     BROKEN,
 )
-from .utils import build_query_from_messages, build_chunked_queries, _split_system
+from .utils import build_query_from_messages, build_chunked_queries, _split_system, max_query_chars
 
 
 @dataclass
@@ -111,19 +110,17 @@ async def next_query(
     # y ~150-200K caracteres por turno en vez de 1 (réplica de una sesión real de 32 turnos: 73 generaciones, 5,2M).
     covered, base = [], 0
     if full:
-        chunks = build_chunked_queries(messages, tools=tools, passthrough=passthrough, saved_out=covered)
+        chunks = build_chunked_queries(messages, tools=tools, passthrough=passthrough, saved_out=covered, model=model)
     else:
         since = None if saved == "legacy" else saved
         chunks = [build_query_from_messages(messages, tools=tools, passthrough=passthrough,
                                             continuation=True, since=since,
-                                            no_truncate=since is not None)]
-        if since is not None and len(chunks[0]) > int(os.getenv("MIMO_MAX_QUERY_CHARS", "102000")):
+                                            no_truncate=since is not None, model=model)]
+        if since is not None and len(chunks[0]) > max_query_chars(model):
             # lo pendiente desde saved_upto ya no cabe en una query: los warmups lo guardan y el turno sigue ligero
-            from .tool_call import MIMOML_RULES
             base = since
-            chunks = build_chunked_queries(_split_system(messages)[1][since:], saved_out=covered)
-            if tools:
-                chunks[-1] = f"system: {MIMOML_RULES}\n" + chunks[-1]
+            chunks = build_chunked_queries(_split_system(messages)[1][since:], saved_out=covered, model=model,
+                                           rules=bool(tools))
 
     return Plan(
         account=account,

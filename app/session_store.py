@@ -97,13 +97,26 @@ def _is_continuation(messages: list, stored_fingerprint: str) -> int:
     return 0
 
 
+def _anchor(messages: list, saved):
+    """[huella de hist[:saved_upto], saved_upto]: lo que MiMo ya tiene guardado de este request.
+
+    Esc y reescribir cambia el último mensaje: la huella del request entero deja de ser prefijo del siguiente y se
+    abría conversación nueva con todo reenviado (4 trozos previos, 352 s y falló: sesión real 15:51). Lo guardado
+    sí sigue siendo prefijo. Vale mientras saved_upto no cambie: si MiMo guardó el turno que el cliente descartó,
+    seguir ahí le mostraría al modelo un turno que ya no existe."""
+    hist = messages[next((i for i, m in enumerate(messages) if getattr(m, 'role', '') != 'system'), len(messages)):]
+    if not isinstance(saved, int) or not 0 < saved <= len(hist):  # mismos índices que _split_system / saved_upto
+        return None
+    return [_fingerprint(hist[:saved]), saved]
+
+
 def _best_match(sessions: list, messages: list, model: str, client_session: str = None) -> tuple:
-    """(session, (匹配条数, last_used)) or (None, None).
+    """(session, (匹配条数, last_used), por_anchor) or (None, None, False).
 
     同一个开场消息（比如重复跑同一个 /命令）会留下多条同指纹会话：取匹配最长的，平局取最近用过的。
     曾取列表里第一条 → 第二轮接进最旧的会话，里面是别的会话的失败记录（Claude Code 实测）
     """
-    best, best_key = None, None
+    best, best_key, best_anchor = None, None, False
     for s in sessions:
         if s.get('model') != model or not s.get('fingerprint'):
             continue
@@ -118,9 +131,13 @@ def _best_match(sessions: list, messages: list, model: str, client_session: str 
         if time.time() - s.get('last_used', 0) >= SESSION_TTL:
             continue
         n = _is_continuation(messages, s['fingerprint'])
+        anchor = s.get('anchor')
+        by_anchor = not n and bool(anchor) and anchor[1] == s.get('saved_upto')
+        if by_anchor:
+            n = _is_continuation(messages, anchor[0])
         if n and (best_key is None or (n, s.get('last_used', 0)) > best_key):
-            best, best_key = s, (n, s.get('last_used', 0))
-    return best, best_key
+            best, best_key, best_anchor = s, (n, s.get('last_used', 0)), by_anchor
+    return best, best_key, best_anchor
 
 
 def find_account(messages: list, model: str, client_session: str = None):
@@ -131,7 +148,7 @@ def find_account(messages: list, model: str, client_session: str = None):
     """
     found, found_key = None, None
     for key, sessions in _load().items():
-        _, k = _best_match(sessions, messages, model, client_session)
+        _, k, _ = _best_match(sessions, messages, model, client_session)
         if k and (found_key is None or k > found_key):
             found, found_key = key.removeprefix("account_"), k
     return found
@@ -169,10 +186,10 @@ def get_or_create_session(
     # 清理过期会话
     sessions = [s for s in sessions if now - s.get('last_used', 0) < SESSION_TTL]
 
-    best, key_ = _best_match(sessions, messages, model, client_session)
+    best, key_, by_anchor = _best_match(sessions, messages, model, client_session)
     tail = [m for m in messages if getattr(m, 'role', '') != 'system'][key_[0]:] if best else []
     aux = bool(tail) and _content_text(getattr(tail[-1], 'content', '')).startswith(CLAUDE_CODE_AUX_PROMPTS)
-    if tail and (aux or not any(getattr(m, 'role', '') == 'assistant' for m in tail)):
+    if tail and (aux or not by_anchor and not any(getattr(m, 'role', '') == 'assistant' for m in tail)):
         # Fork, no turno: un turno real trae la respuesta anterior del modelo antes de lo nuevo; un fork solo cuelga
         # un mensaje de usuario a lo ya enviado (Claude Code: "Describe your most recent action in 3-5 words" a un
         # subagente, querySource agent_summary), o es el resumen al volver de una pausa (away_summary, que sí trae
@@ -182,6 +199,7 @@ def get_or_create_session(
     if best:
         # 复用会话：更新指纹和最后使用时间
         best['fingerprint'] = current_fp
+        best['anchor'] = _anchor(messages, best.get('saved_upto'))
         best['last_used'] = now
         _save({**db, key: sessions})
         return best['conversation_id'], False

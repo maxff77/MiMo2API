@@ -117,7 +117,7 @@ class ScriptedClient:
         return "ok", "", {}, []
 
 
-def _post_turns(system, script, turns, session="cc-1", accounts=("a",)):
+def _post_turns(system, script, turns, session="cc-1", accounts=("a",), model="mimo-v2.5-pro"):
     ss.SESSION_FILE = Path(tempfile.mkdtemp()) / "sessions.json"
     ar.MimoClient = ScriptedClient
     ScriptedClient.SCRIPT = list(script)
@@ -133,7 +133,7 @@ def _post_turns(system, script, turns, session="cc-1", accounts=("a",)):
     for msgs in turns:
         n = len(CALLS)
         r = http.post("/v1/messages", headers={"x-claude-code-session-id": session} if session else {},
-                      json={"model": "mimo-v2.5-pro", "stream": True, "max_tokens": 10,
+                      json={"model": model, "stream": True, "max_tokens": 10,
                             "system": system, "tools": tools, "messages": msgs})
         assert r.status_code == 200, r.text
         sent.append(CALLS[n:])
@@ -207,7 +207,7 @@ def test_resend_over_the_query_limit_is_saved_by_warmups():
         sent = _post_turns("S" * 100, [True] * 6, t)
         assert any(len(s) > 1 for s in sent[1:]), "algún turno debía pasar del límite y llevar warmups"
         assert all(len(q) <= 5000 for s in sent for q, _ in s), "ninguna query pasa del límite"
-        k = next(i for i, s in enumerate(sent) if i and len(s) > 1)
+        k = max(i for i, s in enumerate(sent) if i and len(s) > 1)  # último turno con warmups
         assert k + 1 < len(sent) and len(sent[k + 1]) == 1 and "TAREA" not in sent[k + 1][0][0], \
             "tras los warmups lo guardado no se reenvía"
     finally:
@@ -323,6 +323,84 @@ def test_away_summary_fork_does_not_take_over_the_conversation():
     assert "stepped away" not in sent[2][-1][0] and "PREGUNTA2" in sent[2][-1][0]
 
 
+def test_reprompt_after_interrupt_continues_the_conversation():
+    """Esc y reescribir: Claude Code cambia el último mensaje (el interrumpido no se guardó en MiMo). La huella del
+    request anterior ya no es prefijo del nuevo → conversación nueva con todo reenviado: 4 trozos previos, 352 s y
+    falló (sesión real, 15:51)."""
+    CALLS.clear()
+    t = _claude_code_turns()
+    again = t[2] + [{"role": "assistant", "content": "listo"}, {"role": "user", "content": "PREGUNTA2 REESCRITA"}]
+    #          turno guardado, PREGUNTA2 interrumpida (no guardada), reescrita
+    sent = _post_turns("S" * 3000, [False, True, True], [t[2], t[3], again])
+    assert len({c for s in sent for _, c in s}) == 1, "debe seguir en la misma conversación"
+    q = sent[2][-1][0]
+    assert "TAREA" not in q and "S" * 100 not in q and "PREGUNTA2 REESCRITA" in q, q[:300]
+
+
+def test_rewind_over_a_saved_turn_opens_a_new_conversation():
+    """Si MiMo sí guardó el turno que el cliente descartó, seguir en esa conversación le mostraría al modelo un turno
+    que ya no existe: ahí sí toca conversación nueva."""
+    CALLS.clear()
+    t = _claude_code_turns()
+    rewind = t[2] + [{"role": "assistant", "content": "listo"}, {"role": "user", "content": "OTRA COSA"}]
+    #          turno guardado, PREGUNTA2 respondida con texto (guardada), el cliente la descarta
+    sent = _post_turns("S" * 3000, [False, False, True], [t[2], t[3], rewind])
+    assert sent[2][-1][1] != sent[1][-1][1] and "TAREA" in sent[2][-1][0]
+
+
+def test_mimo_rate_limit_is_a_429_not_a_dropped_stream():
+    """"请求量超限" llega como evento error dentro del stream: el proxy ya había mandado 200 y cortaba la conexión →
+    Claude Code reintentaba cada ~37 s durante 30 min sin decir por qué (sesión real, 19:01)."""
+    from app.mimo_client import MimoApiError, _event_error
+    assert _event_error({"type": "text", "content": "抱歉，目前请求量超限，请稍后重试！"}).status_code == 429
+
+    class Limited:
+        def __init__(self, account):
+            pass
+
+        async def stream_api(self, query, thinking, model, multi_medias=None, conversation_id=None, reasoning_effort=None):
+            raise _event_error({"type": "text", "content": "抱歉，目前请求量超限，请稍后重试！"})
+            yield
+
+    ss.SESSION_FILE = Path(tempfile.mkdtemp()) / "sessions.json"
+    ar.MimoClient = Limited
+    ar.validate_api_key = lambda auth: True
+    vars(ar.config_manager).pop("get_next_account", None)
+    ar.config_manager.config.mimo_accounts = [MimoAccount(service_token="x", user_id="a", xiaomichatbot_ph="x", is_valid=True)]
+    r = TestClient(_app()).post("/v1/messages", json={"model": "mimo-v2.5-pro", "stream": True, "max_tokens": 10,
+                                                      "messages": [{"role": "user", "content": "hola"}]})
+    assert r.status_code == 429 and r.headers.get("retry-after"), (r.status_code, r.text[:200])
+    assert r.json()["error"]["type"] == "rate_limit_error" and "请求量超限" in r.text
+
+
+def test_ultra_queries_fit_its_50k_limit():
+    """El gateway ultra (fastchat) contesta "query is too long" pasado 50000 caracteres (medido 6 dic: 50000 pasa,
+    50001 no) y el proxy partía a 102K para todos los modelos: con Claude Code (system + tools ~147K) el ultra
+    fallaba en cada intento."""
+    t = _claude_code_turns()
+    t.append(t[-1] + [{"role": "assistant", "content": [{"type": "tool_use", "id": "c9", "name": "Bash", "input": {"command": "ls"}}]},
+                      {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c9", "content": "R" * 60000}]}])
+    sent = _post_turns("S" * 130000, [True, True, False, True, True, True], t, model="mimo-v2.6-pro-ultraspeed-studio")
+    sizes = [len(q) for s in sent for q, _ in s]
+    assert max(sizes) <= 50000, sizes
+
+
+def test_last_chunk_with_restated_rules_stays_under_the_limit():
+    """El último chunk lleva MIMOML_RULES delante (890 caracteres) y se añadían después de llenar el chunk: si el
+    resto del historial casi lo llenaba, la query pasaba del límite y MiMo la rechazaba."""
+    import os
+    from app.tool_call import MIMOML_RULES
+    os.environ["MIMO_MAX_QUERY_CHARS"] = "20000"
+    try:
+        for fill in range(15000, 20001, 250):
+            t = [[{"role": "user", "content": "TAREA"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "B" * fill}]]
+            sizes = [len(q) for s in _post_turns("S" * 30000, [False], t) for q, _ in s]
+            assert max(sizes) <= 20000, (fill, sizes)
+            assert MIMOML_RULES in CALLS[-1][0]
+    finally:
+        del os.environ["MIMO_MAX_QUERY_CHARS"]
+
+
 def _app():
     api = FastAPI()
     api.include_router(ar.router)
@@ -337,7 +415,11 @@ if __name__ == "__main__":
                test_sessions_with_the_same_first_message_do_not_mix, test_banned_account_is_dropped_and_the_turn_moves_on,
                test_agent_summary_fork_does_not_take_over_the_conversation,
                test_prompt_sent_as_block_then_as_text_stays_in_the_conversation,
-               test_away_summary_fork_does_not_take_over_the_conversation):
+               test_away_summary_fork_does_not_take_over_the_conversation,
+               test_reprompt_after_interrupt_continues_the_conversation,
+               test_rewind_over_a_saved_turn_opens_a_new_conversation,
+               test_mimo_rate_limit_is_a_429_not_a_dropped_stream,
+               test_ultra_queries_fit_its_50k_limit, test_last_chunk_with_restated_rules_stays_under_the_limit):
         CALLS.clear()
         try:
             fn()

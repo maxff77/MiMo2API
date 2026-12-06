@@ -103,6 +103,13 @@ async def send_warmup(client, query: str, model: str, conv_id: str, tries: int =
     raise RuntimeError(f"warmup: el modelo llamó herramientas en {tries} intentos")
 
 
+def _event_error(payload) -> "MimoApiError":
+    """Evento `error` del stream de MiMo. "请求量超限" = MiMo limita el modelo (5 dic: mimo-v2.6-flash en las 3 cuentas a
+    la vez, mimo-v2.5-pro respondía): es un 429 que el cliente debe esperar, no un fallo del proxy."""
+    body = json.dumps(payload, ensure_ascii=False)
+    return MimoApiError(429 if "请求量超限" in body else 502, body)
+
+
 class MimoApiError(Exception):
     """MiMo API上游错误，携带HTTP状态码和响应体"""
     def __init__(self, status_code: int, response_body: str):
@@ -323,7 +330,7 @@ class MimoClient:
 
             async for event, payload in self._iter_events(response, rec):
                 if event == "error":
-                    raise MimoApiError(502, json.dumps(payload, ensure_ascii=False))
+                    raise _event_error(payload)
                 if event == "message" and isinstance(payload, dict):
                     if fastchat:
                         for mode, text in self._fastchat_message(payload, splitter):
@@ -470,7 +477,7 @@ class MimoClient:
 
                 async for event, payload in self._iter_events(response, rec):
                     if event == "error":
-                        raise MimoApiError(502, json.dumps(payload, ensure_ascii=False))
+                        raise _event_error(payload)
                     if event == "message" and isinstance(payload, dict):
                         if fastchat:
                             for mode, text in self._fastchat_message(payload, splitter):

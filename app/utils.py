@@ -11,6 +11,15 @@ from typing import Optional, List, Tuple, Dict, Any
 from .config import MimoAccount
 
 
+def max_query_chars(model: str = "") -> int:
+    """Tope de caracteres por query que acepta MiMo: 102000 en react/chat (issue #20). El gateway ultra (fastchat)
+    contesta "query is too long" pasado 50000 (medido 6 dic 2026: 50000 pasa, 50001 no; cuenta caracteres, no
+    tokens), y con el tope de 102K Claude Code fallaba en cada intento con el ultra."""
+    from .mimo_client import _use_fastchat
+    limit = int(__import__("os").getenv("MIMO_MAX_QUERY_CHARS", "102000"))
+    return min(limit, 50000) if _use_fastchat(model) else limit
+
+
 def parse_curl(curl_command: str) -> Optional[MimoAccount]:
     """解析cURL命令提取Mimo账号凭证。"""
     account = {
@@ -440,6 +449,7 @@ def build_query_from_messages(
     continuation: bool = False,
     no_truncate: bool = False,
     since: int = None,
+    model: str = "",
 ) -> str:
     """从消息列表构建查询字符串。
 
@@ -528,7 +538,7 @@ def build_query_from_messages(
     # 老模型（v2-flash 等）若服务端拒长文本，可调小 MIMO_MAX_QUERY_CHARS 环境变量覆盖。
     # continuation 模式下只发增量，通常远低于限制。
     # 非 continuation 模式下采用滑动窗口：保留 system，从尾部裁剪历史。
-    MAX_QUERY_CHARS = int(__import__("os").getenv("MIMO_MAX_QUERY_CHARS", "102000"))
+    MAX_QUERY_CHARS = max_query_chars(model)
     if not no_truncate and len(full_query) > MAX_QUERY_CHARS:
         system_prefix = ""
         history_parts = query_parts
@@ -560,11 +570,15 @@ def build_chunked_queries(
     tools: list = None,
     passthrough: bool = False,
     saved_out: list = None,
+    model: str = "",
+    rules: bool = None,
 ) -> list:
     """当全量 query 超限时，按消息边界拆分成多个 chunk。
 
     saved_out: si se pasa una lista, se le añade cuántos mensajes (tras el system inicial) quedan enteros en los
     chunks previos al último. MiMo guarda esos chunks (se leen hasta el final) aunque el último se corte.
+    model: el tope depende del modelo (max_query_chars).
+    rules: MIMOML_RULES delante del último chunk. None = solo si hay tools y se parte; True = siempre.
 
     每个 chunk 包含 system + tools + 一部分历史消息，均在限制内。
     调用方按顺序发送 chunk，MiMo 通过 conversationId 累积上下文。
@@ -573,9 +587,10 @@ def build_chunked_queries(
     Returns:
         [query_str, ...] — 如果不需要拆分则返回 [full_query]（单元素列表）
     """
-    MAX_QUERY_CHARS = int(__import__("os").getenv("MIMO_MAX_QUERY_CHARS", "102000"))
+    MAX_QUERY_CHARS = max_query_chars(model)
 
-    from .tool_call import build_tool_prompt
+    from .tool_call import build_tool_prompt, MIMOML_RULES
+    head = f"system: {MIMOML_RULES}\n" if (bool(tools) if rules is None else rules) else ""
 
     # 提取 system 和 tool prompt（non_system_msgs 仍含对话中段的 system）
     system_text, non_system_msgs = _split_system(messages)
@@ -591,10 +606,10 @@ def build_chunked_queries(
 
     # 先试整体构建（不做截断，让 build_chunked_queries 自己拆分）
     full_query = build_query_from_messages(messages, tools=tools, passthrough=passthrough, no_truncate=True)
-    if len(full_query) <= MAX_QUERY_CHARS:
+    if len(full_query) + (len(head) if rules else 0) <= MAX_QUERY_CHARS:
         if saved_out is not None:
             saved_out.append(0)
-        return [full_query]
+        return [head + full_query] if rules else [full_query]
 
     # 需要拆分：把 non_system_msgs 转成 "role: content" 字符串列表
     msg_strs = []
@@ -612,7 +627,9 @@ def build_chunked_queries(
         msg_strs.append(f"{msg.role}: {content}")
 
     # 按消息边界拆分 — system prompt 只在第一个 chunk 注入
-    available = MAX_QUERY_CHARS - 1  # 后续 chunk 不带 system
+    # 后续 chunk 不带 system。Se reserva el sitio de head en todos: va delante del último y, sumado después de
+    # llenarlo, lo sacaba del tope (MiMo rechaza la query). Solo si deja la mitad: un presupuesto ≤0 cuelga el bucle.
+    available = MAX_QUERY_CHARS - 1 - (len(head) if len(head) < MAX_QUERY_CHARS // 2 else 0)
     chunks = []
     current_parts = []
     current_len = 0
@@ -677,8 +694,7 @@ def build_chunked_queries(
     final = [c for c in chunks if c.strip()]
     if saved_out is not None:
         saved_out.append(n_done)
-    if tools and len(final) > 1:
-        from .tool_call import MIMOML_RULES
-        final[-1] = f"system: {MIMOML_RULES}\n" + final[-1]
+    if head and (rules or len(final) > 1):
+        final[-1] = head + final[-1]
     print(f"[QueryGuard] Query split into {len(final)} chunks: {[len(c) for c in final]} chars")
     return final
