@@ -3,7 +3,7 @@ title: "Xiaomi signup: overseas email flow, human solves the captcha, probe spec
 author: Pedro
 date: 2026-12-06
 branch: fix/conversation-continuity
-cost: { minutes: 66, tokens: 331139 }
+cost: { minutes: 67, tokens: 337003 }
 id: l-58003e32
 scope: repo
 status: active
@@ -38,6 +38,10 @@ touches:
 - The pages show an "Aceptar cookies" banner; dismiss it before filling.
 - The mail worker's read token already exists as a hardcoded default in the mail engine's own scripts; the probe copies it into a gitignored .env (0600) in the tool directory and runs with `node --env-file=.env`. Never in argv, never committed.
 - The signup run uses a 2-3 domain file reserved for MiMo (~/.mimo2api-auth/signup/domains-mimo.txt), not the full shared pool.
+- Updated: the signup tool now loads the .env next to its own script at startup (process.loadEnvFile), so `node --env-file` is no longer needed; real environment variables still take precedence.
+- The help text must stay a plain template literal: backticks inside it terminate the template and break the module (this happened and shipped in a commit).
+
+In the code: tools/xiaomi-signup/signup-xiaomi.mjs (loadLocalEnv, USAGE); .env is 0600 and gitignored.
 
 ## Tried and ruled out
 - Pure-HTTP signup first: the signup is a JS SPA with Xiaomi risk scripts and no public endpoint, so the browser is the probe's first rung.

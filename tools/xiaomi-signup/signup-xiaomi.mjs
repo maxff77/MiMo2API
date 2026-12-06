@@ -819,7 +819,7 @@ Options:
   --hard-cap SECONDS        per-attempt hard cap (default 600)
   --help                    show this help
 
-Environment: EMAIL_WORKER_URL, EMAIL_TOKEN (or run with `node --env-file=.env`).
+Environment: EMAIL_WORKER_URL, EMAIL_TOKEN (read from the environment or the tool's .env).
 `
 
 export function runCli(argv, deps) {
@@ -922,7 +922,19 @@ function makePrompt() {
   })
 }
 
+function loadLocalEnv() {
+  // Read the .env next to this script when the environment is missing the
+  // worker settings; real environment variables take precedence.
+  if (process.env.EMAIL_TOKEN && process.env.EMAIL_WORKER_URL) return
+  try {
+    process.loadEnvFile(fileURLToPath(new URL('.env', import.meta.url)))
+  } catch {
+    // no .env next to the tool
+  }
+}
+
 export async function main(argv = process.argv.slice(2)) {
+  loadLocalEnv()
   const clock = {
     now: () => Date.now(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
