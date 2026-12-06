@@ -159,6 +159,34 @@ def test_import_strips_cookie_quotes_from_the_state():
     assert sent["xiaomichatbot_ph"] == STATE["xiaomichatbot_ph"]
 
 
+def test_the_panel_import_cookie_endpoint_strips_quotes():
+    # Same root cause on the panel side: values pasted from DevTools come quoted.
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import app.routes as routes
+    from app.auth import verify_admin
+
+    seen = []
+
+    async def fake_validate(st, uid, ph):
+        seen.append((st, uid, ph))
+        return {"ok": True}
+
+    original = routes._validate_and_save
+    routes._validate_and_save = fake_validate
+    try:
+        api = FastAPI()
+        api.include_router(routes.router)
+        api.dependency_overrides[verify_admin] = lambda: "admin"
+        response = TestClient(api).post("/api/account/import-cookie", json={
+            "serviceToken": ' "st+/=" ', "userId": "42", "xiaomichatbot_ph": '"ph=="',
+        })
+    finally:
+        routes._validate_and_save = original
+    assert response.json() == {"ok": True}
+    assert seen == [("st+/=", "42", "ph==")]
+
+
 def test_a_panel_rejection_exits_5():
     with tempfile.TemporaryDirectory() as directory:
         write_state(directory)

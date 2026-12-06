@@ -1335,9 +1335,12 @@ async def import_cookie(request: Request, username: str = Depends(verify_admin))
     except Exception:
         raise HTTPException(400, "invalid json")
 
-    st = (data.get("serviceToken") or "").strip()
-    uid = (data.get("userId") or "").strip()
-    ph = (data.get("xiaomichatbot_ph") or "").strip()
+    # DevTools / cookie jars show these as RFC 6265 quoted values ("..."); sent
+    # quoted, MiMo rejects the ph with 401. import-curl's regex already strips them.
+    def _bare(key):
+        return (data.get(key) or "").strip().strip('"')
+
+    st, uid, ph = _bare("serviceToken"), _bare("userId"), _bare("xiaomichatbot_ph")
 
     if not st or not uid or not ph:
         return {"ok": False, "error": "缺少必要字段 (serviceToken, userId, xiaomichatbot_ph)"}
