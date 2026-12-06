@@ -3,7 +3,7 @@ title: "Xiaomi signup: overseas email flow, human solves the captcha, probe spec
 author: Pedro
 date: 2026-12-06
 branch: fix/conversation-continuity
-cost: { minutes: 63, tokens: 309684 }
+cost: { minutes: 66, tokens: 331139 }
 id: l-58003e32
 scope: repo
 status: active
@@ -36,6 +36,8 @@ touches:
 - The register page lands directly on the email form (region=US, es_US): `input[name=email]`, `password`, `repassword`, checkbox, button "Siguiente". There is no "use an email address" step. Password policy is 8-16 chars with 2 of digits/letters/symbols; the 14-char alphanumeric generator complies.
 - A wrong password is rejected with "El usuario o la contraseña que ingresó son incorrectos." That exact wording must be in the reject hints, or the tool waits until the captcha timeout instead of exiting with the rejected code.
 - The pages show an "Aceptar cookies" banner; dismiss it before filling.
+- The mail worker's read token already exists as a hardcoded default in the mail engine's own scripts; the probe copies it into a gitignored .env (0600) in the tool directory and runs with `node --env-file=.env`. Never in argv, never committed.
+- The signup run uses a 2-3 domain file reserved for MiMo (~/.mimo2api-auth/signup/domains-mimo.txt), not the full shared pool.
 
 ## Tried and ruled out
 - Pure-HTTP signup first: the signup is a JS SPA with Xiaomi risk scripts and no public endpoint, so the browser is the probe's first rung.
@@ -61,3 +63,7 @@ In the code: tools/xiaomi-signup/signup-xiaomi.mjs (mailbox, run, Apostate adapt
 - The real login probe needs the human's credentials on a TTY; a fake-account run (`nobody@example.com`) validated fill + submit + rejection classification end-to-end.
 
 In the code: tools/xiaomi-signup/signup-xiaomi.mjs (clickButton prefers button > [role=button] > a; anchored SUBMIT/CREATE/VERIFY; checkBoxes; dismissCookieBanner; retrySubmit after 8 s); state/import facts in the earlier sections of this learning.
+- Verified: the worker's read endpoint answers 200 with the 64-char Bearer token; without it the run exits 2 asking for EMAIL_TOKEN before touching the browser.
+- `.env` must stay in .gitignore — it now is.
+
+In the code: tools/xiaomi-signup/.env (local, 0600, ignored); tools/xiaomi-signup/signup-xiaomi.mjs reads process.env only.

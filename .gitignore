@@ -1,5 +1,6 @@
 config.json
 .secret_key
+.env
 __pycache__/
 *.pyc
 sessions.json

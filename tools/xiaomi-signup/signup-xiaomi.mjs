@@ -819,7 +819,7 @@ Options:
   --hard-cap SECONDS        per-attempt hard cap (default 600)
   --help                    show this help
 
-Environment: EMAIL_WORKER_URL, EMAIL_TOKEN.
+Environment: EMAIL_WORKER_URL, EMAIL_TOKEN (or run with `node --env-file=.env`).
 `
 
 export function runCli(argv, deps) {
