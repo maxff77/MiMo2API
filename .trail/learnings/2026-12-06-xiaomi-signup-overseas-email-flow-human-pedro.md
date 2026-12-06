@@ -3,7 +3,7 @@ title: "Xiaomi signup: overseas email flow, human solves the captcha, probe spec
 author: Pedro
 date: 2026-12-06
 branch: fix/conversation-continuity
-cost: { minutes: 123, tokens: 1009531 }
+cost: { minutes: 136, tokens: 1030649 }
 id: l-58003e32
 scope: repo
 status: active
@@ -46,6 +46,8 @@ In the code: tools/xiaomi-signup/signup-xiaomi.mjs (loadLocalEnv, USAGE); .env i
 - The /sts 401 page in the first run is a separate cause: the SSO must start from aistudio's own loginUrl (GET /open-apis/user/info → 401 + loginUrl with a signed /sts?sign=... callback). A bare serviceLogin callback is unsigned.
 - New accounts also hit an identity email gate (account.xiaomi.com/fe/service/identity/verifyEmail, input name=ticket, code by mail) and a first-login agreement modal (18+ and terms). The modal only opens from the SPA's own "Sign in" button; its inputs are appearance-none, so click the labels, not check(). Confirming sends POST /open-apis/agreement/event.
 - Login uses one persistent profile per account with a fixed fingerprint seed (.apostate-seed): a new seed is a new device and re-triggers the identity email; a shared profile would hand one account's session to another.
+- Verified end to end on brand-new accounts: two signups made by the tool (agreement modal included) were imported through the panel and answered the real "hi" probe. The signup → import path works as shipped; the earlier "agreement on a fresh account is unverified" no longer applies.
+- The panel's manual cookie import strips the quotes too, so values pasted from DevTools work the same as the script.
 
 ## Tried and ruled out
 - Pure-HTTP signup first: the signup is a JS SPA with Xiaomi risk scripts and no public endpoint, so the browser is the probe's first rung.
@@ -83,3 +85,6 @@ In the code: tools/xiaomi-signup/.env (local, 0600, ignored); tools/xiaomi-signu
 - The login form label "Correo/Teléfono/Cuenta Mi" (and 邮箱/手机号码/小米ID) must not count as a phone/SMS step.
 
 In the code: tools/xiaomi-signup/signup-xiaomi.mjs (pickCookies, loginUrlFor, acceptAgreement, handleIdentityGate, open per-account profile); scripts/import_signup.py (unquote/payload_of); app/routes.py import-curl regex already strips quotes.
+- The running server does not hot-reload: a change to the panel's import route only applies after restarting it. The import script strips quotes itself, so it works against an old server.
+
+In the code: app/routes.py import_cookie (_bare); per-account bulk import is `for f in ~/.mimo2api-auth/signup/*@*.json; do ./venv/bin/python scripts/import_signup.py "$f"; done` (re-import replaces by user_id; states without cookies exit 2 and are skipped).
