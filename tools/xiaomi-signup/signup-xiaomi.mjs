@@ -8,12 +8,13 @@
 // verification in the visible window; nothing of that is automated.
 //
 // Both phases write `~/.mimo2api-auth/signup/<email>.json` (0600) with the
-// cookies and password. Import happens elsewhere: scripts/import_signup.py
-// reads that file and calls the admin panel's import endpoint.
+// cookies and password, then run scripts/import_signup.py on it, which adds
+// the account through the admin panel's import endpoint (--no-import skips it).
 //
 // stdout: the account email (signup also allows reading email:password from a
 // TTY only). Progress and diagnostics go to stderr.
 
+import { spawnSync } from 'node:child_process'
 import { randomBytes, randomInt } from 'node:crypto'
 import {
   appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync,
@@ -23,7 +24,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const EXIT = { ok: 0, config: 2, captcha: 3, code: 4, rejected: 5, page: 6 }
+// import: the account was created and saved, but adding it to the pool failed.
+export const EXIT = { ok: 0, config: 2, captcha: 3, code: 4, rejected: 5, page: 6, import: 7 }
 
 const DEFAULT_WORKER_URL = 'https://email-inbound.lohari.workers.dev/emails'
 const DEFAULT_DOMAINS_FILE = join(homedir(), 'Documents', 'deepseek-creator account', 'config', 'domains.txt')
@@ -57,6 +59,7 @@ export function parseArgs(argv) {
     codeTimeoutSeconds: 180,
     captchaTimeoutSeconds: 0,
     hardCapSeconds: 600,
+    noImport: false,
     help: false,
   }
   const integer = (name, raw, min) => {
@@ -87,6 +90,7 @@ export function parseArgs(argv) {
       case '--code-timeout': options.codeTimeoutSeconds = integer(arg, value(), 1); break
       case '--captcha-timeout': options.captchaTimeoutSeconds = integer(arg, value(), 0); break
       case '--hard-cap': options.hardCapSeconds = integer(arg, value(), 1); break
+      case '--no-import': options.noImport = true; break
       case '--help':
       case '-h':
         options.help = true
@@ -808,6 +812,13 @@ async function safe(call) {
   }
 }
 
+async function importCaptured(email, { importAccount, stderr }) {
+  if (!importAccount) return EXIT.ok
+  if (await importAccount(email) === 0) return EXIT.ok
+  stderr(`import failed; the account is saved. Retry: ./venv/bin/python scripts/import_signup.py ${email}`)
+  return EXIT.import
+}
+
 export async function run(options, deps) {
   const {
     browser, mailbox, clock, stdout, stderr, randomInt: nextInt, domains = [],
@@ -908,7 +919,7 @@ export async function run(options, deps) {
     state.saveAccount(email, { phase: 'signup', status: 'cookies_captured', ...result.cookies })
     stdout(email)
     stderr(`cookies captured for ${email}`)
-    return EXIT.ok
+    return importCaptured(email, deps)
   }
 
   return lastKind ? exitFor(lastKind) : EXIT.page
@@ -946,7 +957,7 @@ async function runLogin(options, deps, captchaTimeoutMs) {
   state.saveAccount(email, { phase: 'login', status: 'cookies_captured', password, ...result.cookies })
   stdout(email)
   stderr(`cookies captured for ${email}`)
-  return EXIT.ok
+  return importCaptured(email, deps)
 }
 
 // ─── CLI ────────────────────────────────────────────────────────────────────
@@ -958,9 +969,10 @@ password, capture the three MiMo cookies, and write the account state file.
 Phase 2 (--mode signup): register a new account with an address on your own
 domains, read the verification code from the mail worker, and write the state.
 
-The importer (scripts/import_signup.py) reads the state file and validates the
-account through the admin panel. A human solves the captcha and any phone/SMS
-step in the visible browser window; nothing of that is automated.
+On success the tool runs scripts/import_signup.py, which validates the account
+through the admin panel (the server must be running) and adds it to the pool.
+A human solves the captcha and any phone/SMS step in the visible browser
+window; nothing of that is automated.
 
 Options:
   --mode login|signup       required
@@ -971,6 +983,7 @@ Options:
   --code-timeout SECONDS    verification code wait (default 180)
   --captcha-timeout SEC     cap for a captcha/extra step (0 = up to the 600 s hard cap)
   --hard-cap SECONDS        per-attempt hard cap (default 600)
+  --no-import               only save the state file; do not add it to the pool
   --help                    show this help
 
 Environment: EMAIL_WORKER_URL, EMAIL_TOKEN (read from the environment or the tool's .env).
@@ -1003,7 +1016,7 @@ export function runCli(argv, deps) {
     }
     domains = shuffle(domains, deps.randomInt)
   }
-  return run(options, { ...deps, domains })
+  return run(options, { ...deps, domains, importAccount: options.noImport ? undefined : deps.importAccount })
 }
 
 // ─── Entry point ────────────────────────────────────────────────────────────
@@ -1117,6 +1130,16 @@ export async function main(argv = process.argv.slice(2)) {
       stdout: (line) => process.stdout.write(`${line}\n`),
       stderr,
       randomInt,
+      // The importer's output goes to stderr: stdout carries only the email.
+      importAccount: (email) => {
+        const repo = fileURLToPath(new URL('../..', import.meta.url))
+        const result = spawnSync(
+          join(repo, 'venv', 'bin', 'python'),
+          [join(repo, 'scripts', 'import_signup.py'), email],
+          { stdio: ['ignore', 2, 2] },
+        )
+        return result.status ?? 1
+      },
     })
   } catch (error) {
     stderr(`error: ${error.message}`)

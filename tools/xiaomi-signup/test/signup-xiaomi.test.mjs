@@ -44,6 +44,9 @@ test('parseArgs: defaults, mode, and validation', () => {
   assert.equal(parsed.email, 'a@b.test')
   assert.equal(parsed.attempts, 2)
 
+  assert.equal(defaults.noImport, false)
+  assert.equal(parseArgs(['--no-import']).noImport, true)
+
   assert.throws(() => parseArgs(['--mode', 'nope']))
   assert.throws(() => parseArgs(['--bogus']))
   assert.throws(() => parseArgs(['--attempts', '0']))
@@ -351,6 +354,51 @@ test('a failed attempt past the cap stops the retries', async () => {
   assert.equal(code, EXIT.captcha)
   assert.equal(h.browser.calls.signup.length, 1)
   assert.equal(h.out.length, 0)
+})
+
+// ─── Auto-import into the pool ─────────────────────────────────────────────
+
+function fakeImport(status = 0) {
+  const calls = []
+  return { calls, importAccount: async (email) => { calls.push(email); return status } }
+}
+
+test('a signup success imports the printed account', async () => {
+  const h = harness({ fetchImpl: makeFetch({ rows: () => [CODE_ROW] }) })
+  const imp = fakeImport()
+  const code = await runCli(['--mode', 'signup', '--attempts', '1'], { ...h.deps, importAccount: imp.importAccount })
+
+  assert.equal(code, EXIT.ok)
+  assert.deepEqual(imp.calls, h.out)
+})
+
+test('a failed import exits import, keeps the capture, and says how to retry', async () => {
+  const h = harness({ fetchImpl: makeFetch({ rows: () => [CODE_ROW] }) })
+  const imp = fakeImport(6)
+  const code = await runCli(['--mode', 'signup', '--attempts', '1'], { ...h.deps, importAccount: imp.importAccount })
+
+  assert.equal(code, EXIT.import)
+  const email = h.out[0]
+  assert.equal(h.state.loadAccount(email).status, 'cookies_captured')
+  assert.ok(h.err.some((line) => line.includes(`import_signup.py ${email}`)))
+})
+
+test('--no-import skips the import', async () => {
+  const h = harness({ fetchImpl: makeFetch({ rows: () => [CODE_ROW] }) })
+  const imp = fakeImport()
+  const code = await runCli(['--mode', 'signup', '--attempts', '1', '--no-import'], { ...h.deps, importAccount: imp.importAccount })
+
+  assert.equal(code, EXIT.ok)
+  assert.deepEqual(imp.calls, [])
+})
+
+test('a login success imports the account too', async () => {
+  const h = harness({ prompt: async () => ({ email: 'me@d.test', password: 'secret-pass' }) })
+  const imp = fakeImport()
+  const code = await runCli(['--mode', 'login'], { ...h.deps, importAccount: imp.importAccount })
+
+  assert.equal(code, EXIT.ok)
+  assert.deepEqual(imp.calls, ['me@d.test'])
 })
 
 // ─── Slice C: login orchestration ──────────────────────────────────────────
