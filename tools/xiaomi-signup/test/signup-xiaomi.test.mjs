@@ -423,6 +423,10 @@ test('classifyBody separates domain, taken-address, and account rejections', () 
   assert.equal(classifyBody('This email address is not a valid email'), 'domain_rejected')
   assert.equal(classifyBody('This email address is already registered'), 'address_taken')
   assert.equal(classifyBody('Incorrect email or password'), 'rejected')
+  assert.equal(
+    classifyBody('El usuario o la contraseña que ingresó son incorrectos.'),
+    'rejected',
+  )
   assert.equal(classifyBody('Enter your password'), null)
 })
 

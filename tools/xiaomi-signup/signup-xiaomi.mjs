@@ -207,6 +207,9 @@ const ADDRESS_TAKEN_HINTS = [
 // Account-level failures: retrying with another address would not help.
 const REJECT_HINTS = [
   'incorrect email or password', 'wrong password', 'invalid password',
+  'incorrect password', 'username or password',
+  // Verified live: "El usuario o la contraseña que ingresó son incorrectos."
+  'usuario o la contraseña', 'son incorrectos',
   'contraseña incorrecta', 'account is blocked', 'account blocked',
 ]
 
@@ -367,9 +370,11 @@ const EMAIL_SELECTORS = [
   'input[placeholder*="correo" i]',
   'input[placeholder*="usuario" i]',
 ]
-const SUBMIT = /sign in|log in|log-in|iniciar sesión|iniciar sesion|entrar|continue|continuar|next|siguiente/i
-const CREATE = /create|create account|register|sign up|registrarse|crear cuenta|continuar|next|siguiente/i
-const VERIFY = /verify|verificar|confirm|confirmar|continue|continuar|next|siguiente|create|crear/i
+// Anchored: the page also has nav links named "Iniciar sesión"/"Registrarse"
+// and "Iniciar sesión con Google"; unanchored matches click the wrong element.
+const SUBMIT = /^(sign in|log in|log-in|iniciar sesión|iniciar sesion|entrar|continue|continuar|next|siguiente)$/i
+const CREATE = /^(siguiente|next|continuar|continue|crear cuenta|create account|registrarse|register|sign up)$/i
+const VERIFY = /^(verify|verificar|confirm|confirmar|continue|continuar|next|siguiente|create|crear)$/i
 
 export function createApostateBrowser({
   profileRoot = join(homedir(), '.mimo2api-auth', 'profiles'),
@@ -404,15 +409,19 @@ export function createApostateBrowser({
   }
 
   const clickButton = async (page, pattern) => {
-    const targets = page.locator('button, a, [role=button]').filter({ hasText: pattern })
-    const count = await targets.count().catch(() => 0)
-    for (let i = 0; i < count; i++) {
-      const target = targets.nth(i)
-      if (!(await target.isVisible().catch(() => false))) continue
-      await target.click({ timeout: 8000 }).catch(async () => {
-        await target.evaluate((element) => element.click()).catch(() => {})
-      })
-      return true
+    // Buttons first: nav links repeat the submit's words and come earlier in
+    // the DOM on Xiaomi's pages.
+    for (const selector of ['button', '[role=button]', 'a']) {
+      const targets = page.locator(selector).filter({ hasText: pattern })
+      const count = await targets.count().catch(() => 0)
+      for (let i = 0; i < count; i++) {
+        const target = targets.nth(i)
+        if (!(await target.isVisible().catch(() => false))) continue
+        await target.click({ timeout: 8000 }).catch(async () => {
+          await target.evaluate((element) => element.click()).catch(() => {})
+        })
+        return true
+      }
     }
     return false
   }
@@ -425,6 +434,20 @@ export function createApostateBrowser({
       return true
     }
     return false
+  }
+
+  const checkBoxes = async (page) => {
+    const boxes = page.locator('input[type=checkbox]')
+    const count = await boxes.count().catch(() => 0)
+    for (let i = 0; i < count; i++) {
+      const box = boxes.nth(i)
+      if (!(await box.isVisible().catch(() => false))) continue
+      if (!(await box.isChecked().catch(() => false))) await box.check({ force: true }).catch(() => {})
+    }
+  }
+
+  const dismissCookieBanner = async (page) => {
+    await clickButton(page, /aceptar cookies|accept cookies|accept all|aceptar todo/i)
   }
 
   const warnOnce = (session, key, line) => {
@@ -471,28 +494,44 @@ export function createApostateBrowser({
     await page.keyboard.press('Enter').catch(() => {})
   }
 
-  const waitForOtpStep = async (session, captchaTimeoutMs) => {
+  const waitForOtpStep = async (session, captchaTimeoutMs, retrySubmit) => {
     const cap = captchaTimeoutMs > 0 ? captchaTimeoutMs : Number.POSITIVE_INFINITY
-    const deadline = Date.now() + cap
+    const start = Date.now()
+    const deadline = start + cap
+    let retried = false
     while (Date.now() <= deadline) {
       const inputs = await otpInputs(session.page)
       if (inputs) return { ok: true, inputs }
       const body = await bodyText(session.page)
-      if (hasCaptchaHint(body)) warnOnce(session, 'captcha', 'captcha de Xiaomi en pantalla; resolvelo en la ventana visible')
-      if (hasExtraVerificationHint(body)) warnOnce(session, 'extra', 'Xiaomi pide verificación extra (teléfono/SMS); resolvela a mano o abortá')
+      let warned = false
+      if (hasCaptchaHint(body)) {
+        warnOnce(session, 'captcha', 'captcha de Xiaomi en pantalla; resolvelo en la ventana visible')
+        warned = true
+      }
+      if (hasExtraVerificationHint(body)) {
+        warnOnce(session, 'extra', 'Xiaomi pide verificación extra (teléfono/SMS); resolvela a mano o abortá')
+        warned = true
+      }
       const kind = classifyBody(body)
       if (kind) return { ok: false, kind }
+      // The submit is a plain button whose click can be swallowed before React
+      // hydrates; one Enter in the password field after 8 s retries the form.
+      if (!retried && retrySubmit && !warned && Date.now() - start > 8000) {
+        retried = true
+        await retrySubmit()
+      }
       await session.page.waitForTimeout(1000)
     }
     const body = await bodyText(session.page)
     return { ok: false, kind: hasCaptchaHint(body) ? 'captcha_timeout' : 'page' }
   }
 
-  const waitForSession = async (session, captchaTimeoutMs) => {
+  const waitForSession = async (session, captchaTimeoutMs, retrySubmit) => {
     const cap = captchaTimeoutMs > 0 ? captchaTimeoutMs : Number.POSITIVE_INFINITY
     const start = Date.now()
     const deadline = start + cap
     let nudged = false
+    let retried = false
     while (Date.now() <= deadline) {
       const cookies = await collectCookies(session.context)
       if (cookies) return { ok: true, cookies }
@@ -508,6 +547,10 @@ export function createApostateBrowser({
       }
       const kind = classifyBody(body)
       if (kind) return { ok: false, kind }
+      if (!retried && retrySubmit && !warned && Date.now() - start > 8000) {
+        retried = true
+        await retrySubmit()
+      }
       // Read the aistudio cookie in a separate tab so the human's login/captcha
       // tab is never navigated away from under their hands.
       if (!nudged && !warned && Date.now() - start > 10000) {
@@ -533,6 +576,7 @@ export function createApostateBrowser({
       const session = await open('login')
       try {
         await goto(session.page, LOGIN_URL)
+        await dismissCookieBanner(session.page)
         if (!(await fillFirst(session.page, EMAIL_SELECTORS, email))) {
           stderr('no encontré el campo de email del login; completalo a mano en la ventana')
         }
@@ -542,8 +586,13 @@ export function createApostateBrowser({
           await passwordInput.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {})
         }
         await fillFirst(session.page, ['input[type=password]'], password)
+        await checkBoxes(session.page)
         await clickButton(session.page, SUBMIT)
-        return await waitForSession(session, captchaTimeoutMs)
+        return await waitForSession(
+          session,
+          captchaTimeoutMs,
+          () => passwordInput.press('Enter').catch(() => {}),
+        )
       } catch {
         return { ok: false, kind: 'page' }
       } finally {
@@ -555,6 +604,7 @@ export function createApostateBrowser({
       const session = await open('signup')
       try {
         await goto(session.page, REGISTER_URL)
+        await dismissCookieBanner(session.page)
         await clickButton(session.page, /use an email|email address|correo electrónico|usar un correo/i)
         await session.page.waitForTimeout(1200)
         if (!(await fillFirst(session.page, EMAIL_SELECTORS, email))) {
@@ -568,15 +618,13 @@ export function createApostateBrowser({
           const input = passwords.nth(i)
           if (await input.isVisible().catch(() => false)) await input.fill(password).catch(() => {})
         }
-        const boxes = session.page.locator('input[type=checkbox]')
-        const boxCount = await boxes.count().catch(() => 0)
-        for (let i = 0; i < boxCount; i++) {
-          const box = boxes.nth(i)
-          if (!(await box.isVisible().catch(() => false))) continue
-          if (!(await box.isChecked().catch(() => false))) await box.check({ force: true }).catch(() => {})
-        }
+        await checkBoxes(session.page)
         await clickButton(session.page, CREATE)
-        const otp = await waitForOtpStep(session, captchaTimeoutMs)
+        const otp = await waitForOtpStep(
+          session,
+          captchaTimeoutMs,
+          () => session.page.locator('input[type=password]').last().press('Enter').catch(() => {}),
+        )
         if (!otp.ok) return otp
         const code = await getCode()
         if (!code) return { ok: false, kind: 'code_timeout' }

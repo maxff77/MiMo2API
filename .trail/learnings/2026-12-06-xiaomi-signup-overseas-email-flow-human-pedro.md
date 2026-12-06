@@ -3,7 +3,7 @@ title: "Xiaomi signup: overseas email flow, human solves the captcha, probe spec
 author: Pedro
 date: 2026-12-06
 branch: fix/conversation-continuity
-cost: { minutes: 61, tokens: 281192 }
+cost: { minutes: 63, tokens: 309684 }
 id: l-58003e32
 scope: repo
 status: active
@@ -18,6 +18,7 @@ touches:
   - tools/xiaomi-signup/test/signup-xiaomi.test.mjs
   - app/auth.py
   - requirements.txt
+  - tools/xiaomi-signup/inspect.tmp.mjs
 ---
 
 ## Decided
@@ -31,6 +32,10 @@ touches:
 - The importer decrypts admin_password read-only (a copy of SecretBox) because importing the app's config module runs a module-level ConfigManager, which can create or rewrite config.json in the CWD.
 - A completed signup is saved even if it crossed --hard-cap; the cap only stops retries after a failed attempt.
 - Browser success is the aistudio cookie set, never a specific button or URL: Xiaomi's login/register markup is a React app we cannot verify statically, so selectors are best-effort and the human fills the gaps.
+- Real Xiaomi DOM verified (headless Apostate, no register submissions): the login form is `input[name=account]` + `input[name=password]` + an agreement checkbox, submitted with a `<button>` named "Iniciar sesión". Nav links share those labels ("Iniciar sesión", "Registrarse", "Iniciar sesión con Google"), so click buttons first and anchor the text regex, or the wrong element gets clicked.
+- The register page lands directly on the email form (region=US, es_US): `input[name=email]`, `password`, `repassword`, checkbox, button "Siguiente". There is no "use an email address" step. Password policy is 8-16 chars with 2 of digits/letters/symbols; the 14-char alphanumeric generator complies.
+- A wrong password is rejected with "El usuario o la contraseña que ingresó son incorrectos." That exact wording must be in the reject hints, or the tool waits until the captcha timeout instead of exiting with the rejected code.
+- The pages show an "Aceptar cookies" banner; dismiss it before filling.
 
 ## Tried and ruled out
 - Pure-HTTP signup first: the signup is a JS SPA with Xiaomi risk scripts and no public endpoint, so the browser is the probe's first rung.
@@ -52,3 +57,7 @@ In the code: app/routes.py:_validate_and_save and _probe_account (the import sea
 - In this clone gh resolves to the upstream remote; pass -R maxff77/MiMo2API.
 
 In the code: tools/xiaomi-signup/signup-xiaomi.mjs (mailbox, run, Apostate adapter); scripts/import_signup.py (decrypt_admin_password, post_import); app/routes.py:_validate_and_save does the "hi" probe; state in ~/.mimo2api-auth/signup/ (0600); env EMAIL_WORKER_URL / EMAIL_TOKEN / MIMO_ADMIN_PASSWORD.
+- The first Apostate launch downloads Chromium 155 into ~/Library/Caches/apostate and logs a Widevine EPERM warning; the launch still works.
+- The real login probe needs the human's credentials on a TTY; a fake-account run (`nobody@example.com`) validated fill + submit + rejection classification end-to-end.
+
+In the code: tools/xiaomi-signup/signup-xiaomi.mjs (clickButton prefers button > [role=button] > a; anchored SUBMIT/CREATE/VERIFY; checkBoxes; dismissCookieBanner; retrySubmit after 8 s); state/import facts in the earlier sections of this learning.
