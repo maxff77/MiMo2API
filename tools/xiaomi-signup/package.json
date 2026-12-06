@@ -1,0 +1,19 @@
+{
+  "name": "mimo2api-xiaomi-signup",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Xiaomi/MiMo signup and login probe (Apostate browser)",
+  "bin": {
+    "signup-xiaomi": "./signup-xiaomi.mjs"
+  },
+  "scripts": {
+    "test": "node --test --test-isolation=none --test-force-exit test/*.test.mjs"
+  },
+  "dependencies": {
+    "@heretic-tech/apostate": "^0.5.1"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

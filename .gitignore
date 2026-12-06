@@ -15,4 +15,8 @@ app/src/
 fix_partial.py
 fix_regex.py
 venv/
+node_modules/
 NUL
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
